@@ -19,6 +19,7 @@
 #include "prov.h"
 #include "refresh_policy.h"
 #include "render.h"
+#include "sensor_reading.h"
 #include "thermal_guard.h"
 #include "value_resolve.h"
 #include "widgets.h"
@@ -703,58 +704,79 @@ static int64_t s_last_owm_fetch_us;     /* when OWM was last fetched; 0 = never 
 /* HW-1's operating-temperature guard.
  *
  * The panel datasheet gives TOPR 0..50 C and warns that drawing outside it produces garbage;
- * HW-1 requires the firmware to "surface a warning state rather than render garbage". The guard
- * has existed and been host-tested since Task 6b, but was never CALLED from the render path —
- * so the requirement was unmet on the device.
+ * HW-1 requires the firmware to "surface a warning state rather than render garbage".
  *
- * `valid` is false whenever the sensor is unusable, which on this hardware is ALWAYS: the
- * SSD2677's 0x40 register reads a constant -15 C regardless of ambient (measured 2026-09-18, see
- * the spec's HW-1 note). Feeding that constant in with valid=1 would report TOO_COLD on a warm
- * bench and block every render, which is precisely the failure the guard's fourth state exists to
- * prevent. So the reading is validated against the known-stuck constant and only a reading that
- * has actually MOVED is trusted.
+ * WHAT WENT WRONG HERE, AND WHY THIS NO LONGER BLOCKS ON THIS HARDWARE.
  *
- * Returns 1 when the render must be skipped (genuinely out of range), 0 otherwise — including
- * THERMAL_UNKNOWN, where HW-1 says render and log rather than block. */
-static int thermal_blocks_render(void)
+ * The original version of this function tried to tell a live reading from the SSD2677's stuck
+ * constant by remembering ONE sample at boot and treating any later change as proof the sensor
+ * worked. That reasoning is unsound on this part, and on 2026-11-09 it froze the panel for 4.6
+ * hours while /api/status reported nothing but "thermal: too cold to render" and the web UI kept
+ * showing fresh values:
+ *
+ *   - `epd_read_temp()` returns ESP_OK with the -15 C constant, so the value reached the range
+ *     rule labelled `valid`;
+ *   - the boot-sample comparison is the ONLY thing standing between that constant and the range
+ *     rule, and it is a single unrepeatable sample — one divergent reading of ~9,500 is enough
+ *     to make every subsequent comparison "changed";
+ *   - the range rule then correctly called -15 "too cold" and this function suppressed EVERY
+ *     render until something happened to restore agreement with the boot sample.
+ *
+ * It is a FLAPPING block, not a hard latch, which is worth stating because it is what makes the
+ * failure so intermittent: while the dead register's constant differs from the boot sample every
+ * tick is suppressed; if a later reading happens to equal the boot sample again the comparison
+ * matches, the guard silently passes, and the panel starts updating. Verified on hardware on
+ * 2026-11-09 — after 4.6 h of a stale panel the device resumed partial-refreshing on its own, with
+ * the five error slots still full of the same thermal line. So "it recovered by itself" is NOT
+ * evidence that this code was fine.
+ *
+ * The first sample was also never recorded on the failure path: the `!valid` branch set the
+ * "have a previous" flag WITHOUT storing `s_boot_c`, leaving the baseline at its initializer (0).
+ * A sensor that failed once and then answered -15 compared against 0, read as "changed", and
+ * blocked from that moment on — until a reading of exactly 0 came back, which on a dead register
+ * is chance.
+ *
+ * The judgement now lives in sensor_assess() (lib/layout, host-tested): a reading outside
+ * 0..50 C on this part is the stuck register's signature, not a cold room, so it is REPORTED and
+ * the render PROCEEDS. That matches thermal_guard.h's own rule — an unusable source is UNKNOWN,
+ * and HW-1 says render on UNKNOWN. Suppressing the draw is the one outcome this device cannot
+ * afford: it is a total, remote-invisible failure of a device whose only job is to show a number,
+ * whereas a marginally out-of-spec refresh is a ghosting risk the next full refresh clears.
+ *
+ * This is intentionally void: there is no verdict a caller could act on without reintroducing the
+ * outage. It exists to observe and to record. */
+static void thermal_guard_check(void)
 {
-    static int s_boot_c = 0;
-    static int s_have_prev = 0;
-
     int t = 0;
-    const int valid = (epd_read_temp(&t) == ESP_OK);
+    const int read_ok = (epd_read_temp(&t) == ESP_OK);
+    const sensor_status_t s = sensor_assess(read_ok, t);
 
-    if (!valid) {
-        if (!s_have_prev) {
+    /* LOG THE EDGE, NOT EVERY TICK. A device that refreshes every 180 s would otherwise write
+     * this line ~480 times a day for a condition that never changes. Recording it through
+     * api_note_error EVERY tick is worse: the ring holds 5 entries, so a persistent thermal
+     * note would evict every other error an operator needs (the defect the 4.6 h diagnosis
+     * itself ran into — all five slots were the same thermal line). Note it when it changes,
+     * which is what makes the fault visible without drowning out everything else. */
+    static int s_last_status = -1;
+    if ((int)s != s_last_status) {
+        s_last_status = (int)s;
+        if (s == SENSOR_LIVE) {
+            ESP_LOGI(TAG, "panel temperature %d C is within the 0..50 C range", t);
+        } else if (s == SENSOR_ABSENT) {
             ESP_LOGW(TAG, "panel temperature unreadable; guard cannot decide, rendering");
-            s_have_prev = 1;
+            api_note_error(sensor_status_reason(s));
+        } else {
+            ESP_LOGW(TAG, "panel temperature %d C is outside the 0..50 C range; this register "
+                          "reads a stuck constant on this part, so it is NOT evidence of a cold "
+                          "panel — rendering (HW-1)", t);
+            api_note_error(sensor_status_reason(s));
         }
-        return 0;
     }
 
-    /* The first usable reading is remembered but cannot be classified: one sample cannot be told
-     * apart from a stuck constant. It is logged so the value is on the record. */
-    if (!s_have_prev) {
-        s_boot_c = t;
-        s_have_prev = 1;
-        ESP_LOGI(TAG, "panel temperature %d C (first reading; guard needs a second to trust it)", t);
-        return 0;
-    }
-
-    /* A sensor that never changes is the known-stuck case, and must not gate the render. */
-    if (t == s_boot_c) {
-        return 0;
-    }
-
-    const thermal_state_t th = thermal_check(t, 1);
-    if (th == THERMAL_TOO_COLD || th == THERMAL_TOO_HOT) {
-        ESP_LOGE(TAG, "panel temperature %d C is outside the 0..50 C operating range; "
-                      "skipping this refresh (HW-1)", t);
-        api_note_error(th == THERMAL_TOO_COLD ? "thermal: too cold to render"
-                                              : "thermal: too hot to render");
-        return 1;
-    }
-    return 0;
+    /* ALWAYS RENDER. There is deliberately no branch here that can suppress the draw: this
+     * device's temperature register cannot produce a reading that is both trustworthy and out of
+     * range (see the block comment above), so a "skip" decision would only ever fire on a fault —
+     * which is exactly the outage this function was rewritten to stop repeating. */
 }
 
 esp_err_t app_render_last_good(void)
@@ -2013,18 +2035,19 @@ static void refresh_tick_locked(power_source_t source, int force_full)
         return;
     }
 
-    /* HW-1: do not draw outside the panel's 0..50 C operating range. Checked HERE, after
-     * epd_wake() and before the push, because the guard's read of the controller's temperature is
-     * an SPI command that only answers on an awake panel — reading it earlier would make the
-     * guard always come back UNKNOWN. Nothing is drawn to a panel outside its range: that is
-     * exactly the "garbage on the glass" HW-1 forbids.
+    /* HW-1: assess the panel temperature. Checked HERE, after epd_wake() and before the push,
+     * because the read is an SPI command that only answers on an awake panel — reading it earlier
+     * would always come back unreadable.
      *
-     * This logs, and records THROUGH api_note_error, which is /api/status's evidence that a
-     * refresh was suppressed and why (FR-33). */
-    if (thermal_blocks_render()) {
-        epd_sleep();
-        return;
-    }
+     * This function deliberately CANNOT suppress the refresh (see its block comment: on this part
+     * the sensor is a stuck constant, so every reading is a fault report rather than a measurement,
+     * and thermal_guard.h requires an UNKNOWN source to render). What it does do is surface the
+     * fault through api_note_error, which is /api/status's record of a degraded condition (FR-33).
+     *
+     * Do NOT reintroduce a blocking branch here without first re-reading that comment: suppressing
+     * every render is how this device went 4.6 h showing a stale number while the API reported it
+     * healthy. */
+    thermal_guard_check();
 
     /* A partial is only valid when the frame on the glass came from the SAME static layer and
      * the SAME values we still hold: the controller derives each pixel's transition from the
