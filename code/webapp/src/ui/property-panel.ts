@@ -594,7 +594,7 @@ export function createPropertyPanel(opts: PropertyPanelOptions): PropertyPanelHa
     const nAlert = alertsOf().length;
     const aset = el('fieldset', {}, el('legend', {}, 'Alerts'));
     aset.append(el('p', { className: 'hint' },
-      'One dash means advisory, two mean warning, and three mean severe. Leave space above or below the reading for the dashes.'));
+      'These rules belong to this box. An alert label appears below the reading when both fit. Otherwise the reading stays full size.'));
     for (let i = 0; i < nAlert; i++) {
       /* The description line is updated IN PLACE, for the same focus reason. */
       const desc = el('p', { className: 'hint' }, describeRule(alertsOf()[i]!));

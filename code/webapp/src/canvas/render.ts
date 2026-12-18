@@ -13,12 +13,11 @@
  */
 
 import {
-  type Bitmap,
+  type Bitmap, getPx, PANEL_WIDTH, PANEL_HEIGHT,
   createBitmap,
   setPx,
 } from './bitmap';
 import type { AlertLevel } from '../model/config';
-import { SEVERITY } from '../alerts/rules';
 import { FACES, type Face, type Glyph } from './atlas-data';
 import { faceIdForPx } from './face';
 import type { StaticImage } from './image';
@@ -127,7 +126,7 @@ export function fontMeasure(fontId: number, s: string): { w: number; h: number }
 
 /** Horizontal offset of the text within its box. Unrecognised align falls back to 'L'. */
 function offsetH(a: string, boxW: number, textW: number): number {
-  // C integer division truncates toward zero even when the text overflows.
+  // Match C integer division for oversized text with odd overflow.
   if (a === 'C') return Math.trunc((boxW - textW) / 2);
   if (a === 'R') return boxW - textW;
   return 0;
@@ -160,6 +159,7 @@ function blitGlyphClipped(
   g: Glyph,
   k: number,
   f: ValueField,
+  a?: AlertLayout,
 ): void {
   if (g.w === 0 || g.h === 0) return; /* blank glyph (space): nothing to draw */
   const pitch = (g.w + 7) >> 3;
@@ -179,10 +179,10 @@ function blitGlyphClipped(
       const bx = gx + sx * k;
       const by = gy + sy * k;
       for (let dy = 0; dy < k; dy++) {
-        const py = by + dy;
+        const py = a ? a.group.y + reduced(by + dy - a.ink.y) : by + dy;
         if (py < y0 || py >= y1) continue;
         for (let dx = 0; dx < k; dx++) {
-          const px = bx + dx;
+          const px = a ? a.numberX + reduced(bx + dx - a.ink.x) : bx + dx;
           if (px < x0 || px >= x1) continue;
           setPx(dst, px, py, true);
         }
@@ -226,33 +226,19 @@ function drawIcon(dst: Bitmap, f: ValueField, code: string | undefined): void {
   }
 }
 
-/** See draw_alert() in render.c. Never move or cover the reading. */
-function drawAlert(dst: Bitmap, f: ValueField, top: number, bottom: number): void {
-  const count = SEVERITY[f.alertLevel ?? 'none'];
-  if (!count) return;
-  const units = 4 * count - 1;
-  let size = Math.min(6, Math.max(1, Math.floor(f.h / 16)), Math.floor(f.w / units));
-  const below = f.y + f.h - bottom;
-  const above = top - f.y;
-  const under = below > size || below >= above;
-  const room = under ? below : above;
-  size = Math.min(size, room - 1);
-  if (size <= 0) return;
-
-  const gap = Math.min(size, room - size);
-  const y = under ? bottom + gap : top - gap - size;
-  const x = f.x + offsetH(f.alignH, f.w, units * size);
-  for (let i = 0; i < count; i++) {
-    for (let dy = 0; dy < size; dy++) {
-      for (let dx = 0; dx < 3 * size; dx++) {
-        setPx(dst, x + i * 4 * size + dx, y + dy, true);
-      }
-    }
-  }
+function textLayout(f: ValueField, s: string) {
+  const face = FACES[f.fontId];
+  if (!face) throw new Error(`unknown font id ${f.fontId} for text ${JSON.stringify(s)}`);
+  const m = fontMeasure(f.fontId, s);
+  if (!m) return;
+  const k = faceScale(face);
+  const x = f.x + offsetH(f.alignH, f.w, m.w);
+  const baseline = f.y + offsetV(f.alignV, f.h, m.h) + face.ascent * k;
+  return { face, k, x, baseline };
 }
 
 /** Draw one field's value. Mirrors draw_field(). */
-function drawField(dst: Bitmap, f: ValueField, s: string | undefined): void {
+function drawField(dst: Bitmap, f: ValueField, s: string | undefined, a?: AlertLayout): void {
   if (!s) return; /* nothing to show: leave the static layer intact */
 
   /* An icon box draws a PICTURE from the value, not the string itself: the value is the OWM
@@ -262,39 +248,96 @@ function drawField(dst: Bitmap, f: ValueField, s: string | undefined): void {
     return;
   }
 
-  const face = FACES[f.fontId];
-  /* An unknown font id is a BUG in the caller, not a rendering condition — the firmware
-   * cannot hit this (font_id_t is an enum) and neither should we. Returning quietly is what
-   * let a mis-spelled `font` key blank every label silently, with the only symptom being a
-   * golden-image mismatch hundreds of bytes away. */
-  if (!face) throw new Error(`unknown font id ${f.fontId} for text ${JSON.stringify(s)}`);
-  const m = fontMeasure(f.fontId, s);
-  if (!m) return; /* a character with no glyph: draw nothing, do not guess */
-
-  /* The block-scale factor. fontMeasure already applied it to the width and line height; the
-   * baseline, bearings and advances below apply it here, so pen and ink stay in step. */
-  const k = faceScale(face);
-
-  /* The pen origin is the top-left of the LINE box; glyph ink is then placed relative to the
-   * BASELINE via each glyph's bearing. Placing by ink box alone would float a '.' at the top
-   * of the line. */
-  let penX = f.x + offsetH(f.alignH, f.w, m.w);
-  const penY = f.y + offsetV(f.alignV, f.h, m.h);
-  const baseline = penY + face.ascent * k;
-  let top = f.y + f.h, bottom = f.y;
-
+  const t = textLayout(f, s);
+  if (!t) return;
+  const { face, k, baseline } = t;
+  let penX = t.x;
   for (const cp of codepoints(s)) {
     const g = glyphFor(face, cp);
     if (!g) break;
-    const gy = baseline + g.by * k;
-    if (g.h) {
-      top = Math.min(top, gy);
-      bottom = Math.max(bottom, gy + g.h * k);
-    }
-    blitGlyphClipped(dst, penX + g.bx * k, gy, face, g, k, f);
+    blitGlyphClipped(dst, penX + g.bx * k, baseline + g.by * k, face, g, k, f, a);
     penX += g.advance * k;
   }
-  drawAlert(dst, f, top, bottom);
+}
+
+type Rect = Pick<ValueField, 'x' | 'y' | 'w' | 'h'>;
+interface AlertLayout {
+  ink: Rect;
+  group: Rect;
+  numberX: number;
+  label: ValueField;
+  text: string;
+}
+
+/** Match render.c's 15/16 reduction, retaining even single-pixel strokes. */
+const reduced = (d: number) => Math.trunc((d * 15 + 8) / 16);
+const clamp = (v: number, lo: number, hi: number) => Math.max(lo, Math.min(hi, v));
+
+function inkBounds(f: ValueField, s?: string): Rect | undefined {
+  if (!s) return;
+  if (f.kind === 'i') return f;
+  const t = textLayout(f, s);
+  if (!t) return;
+  let x = Infinity, y = Infinity, right = -Infinity, bottom = -Infinity;
+  let pen = t.x;
+  for (const cp of codepoints(s)) {
+    const g = glyphFor(t.face, cp)!;
+    if (g.w && g.h) {
+      x = Math.min(x, pen + g.bx * t.k);
+      y = Math.min(y, t.baseline + g.by * t.k);
+      right = Math.max(right, pen + (g.bx + g.w) * t.k);
+      bottom = Math.max(bottom, t.baseline + (g.by + g.h) * t.k);
+    }
+    pen += g.advance * t.k;
+  }
+  if (Number.isFinite(x)) return { x, y, w: right - x, h: bottom - y };
+}
+
+/** Centre the label beneath the visible digits, excluding font padding. */
+function alertLayout(f: ValueField, s?: string): AlertLayout | undefined {
+  if (!s || !f.alertLevel || f.alertLevel === 'none' || f.kind === 'i') return;
+  const ink = inkBounds(f, s);
+  if (!ink) return;
+  const text = { advisory: 'Advisory', warning: 'Warning', severe: 'Severe' }[f.alertLevel];
+  const nw = reduced(ink.w - 1) + 1, nh = reduced(ink.h - 1) + 1;
+  const gap = nh >= 60 ? 4 : 2;
+  for (const size of FACES[f.fontId]!.px >= 64 ? [20, 16] : [16]) {
+    const fontId = faceIdForPx(size);
+    const { w, h } = fontMeasure(fontId, text)!;
+    const width = Math.max(nw, w), height = nh + gap + h;
+    if (width > f.w || height > f.h) continue;
+    const x = clamp(ink.x + Math.trunc((ink.w - width) / 2), f.x, f.x + f.w - width);
+    const y = clamp(ink.y + Math.trunc((ink.h - height) / 2), f.y, f.y + f.h - height);
+    if (x < 0 || y < 0 || x + width > PANEL_WIDTH || y + height > PANEL_HEIGHT) continue;
+    const group = { x, y, w: width, h: height };
+    const numberX = x + Math.trunc((width - nw) / 2);
+    const label = { x: x + Math.trunc((width - w) / 2), y: y + nh + gap,
+      w, h, fontId, alignH: 'L', alignV: 'T' };
+    return { ink, group, numberX, label, text };
+  }
+}
+
+function overlaps(a: Rect, b: Rect): boolean {
+  return a.x < b.x + b.w && a.x + a.w > b.x && a.y < b.y + b.h && a.y + a.h > b.y;
+}
+
+/** Check both possible positions of each neighbour, including its full-size fallback. */
+function groupClear(b: Bitmap, g: Rect, fields: ValueField[], values: (string | undefined)[],
+                    layouts: (AlertLayout | undefined)[], self: number): boolean {
+  const area = { x: g.x - 3, y: g.y - 3, w: g.w + 6, h: g.h + 6 };
+  for (const [i, f] of fields.entries()) {
+    if (i === self || !overlaps(area, f)) continue;
+    const ink = inkBounds(f, values[i]);
+    if (ink && overlaps(area, ink)) return false;
+    const other = layouts[i];
+    if (other && overlaps(area, other.group)) return false;
+  }
+  for (let y = area.y; y < area.y + area.h; y++) {
+    for (let x = area.x; x < area.x + area.w; x++) {
+      if (getPx(b, x, y)) return false;
+    }
+  }
+  return true;
 }
 
 /**
@@ -311,9 +354,20 @@ export function renderPage(
 ): Bitmap {
   const b = createBitmap();
   b.data.set(staticLayer.subarray(0, b.data.length));
-  for (let i = 0; i < fields.length; i++) {
-    drawField(b, fields[i]!, values[i]);
-  }
+  // Match widgets.c before computing label positions and checking collisions.
+  fields = fields.map(f => {
+    const x = clamp(Math.trunc(f.x), 0, PANEL_WIDTH);
+    const y = clamp(Math.trunc(f.y), 0, PANEL_HEIGHT);
+    return { ...f, x, y, w: clamp(Math.trunc(f.w), 0, PANEL_WIDTH - x),
+      h: clamp(Math.trunc(f.h), 0, PANEL_HEIGHT - y) };
+  });
+  const layouts = fields.map((f, i) => alertLayout(f, values[i]));
+  const visible = layouts.map((a, i) => a && groupClear(b, a.group, fields, values, layouts, i));
+  fields.forEach((f, i) => {
+    const a = visible[i] ? layouts[i] : undefined;
+    drawField(b, f, values[i], a);
+    if (a) drawField(b, a.label, a.text);
+  });
   return b;
 }
 

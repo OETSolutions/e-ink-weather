@@ -323,25 +323,71 @@ static void test_golden_image_of_default_layout(void)
     TEST_ASSERT_EQUAL_MEMORY(golden, fb, EPD_FB_BYTES);
 }
 
-/* Same geometry as the editor test. Each dash adds exactly 18 x 6 pixels,
- * with the existing number, degree sign and unit untouched. */
-static void test_threshold_markers_preserve_the_temperature(void)
+/* Same geometry as the live NOW and Coop boxes. Check the label against
+ * independently positioned type and the original size after clearing. */
+static void test_alert_label_under_temperature(void)
 {
-    value_field_t f = { .x = 8, .y = 24, .w = 360, .h = 120,
-                        .align_h = 'L', .align_v = 'T', .font_id = FONT_96 };
-    const char *values[] = { "20°F" };
-    canvas_t c;
-    canvas_init(&c, fb);
-    TEST_ASSERT_EQUAL_INT(0, render_compose(&c, static_layer, &f, values, 1));
-    const int plain = ink_in(fb, 8, 24, 368, 144);
-    TEST_ASSERT_GREATER_THAN(0, plain);
-
-    for (int level = ALERT_ADVISORY; level <= ALERT_SEVERE; level++) {
-        f.alert_level = level;
-        TEST_ASSERT_EQUAL_INT(0, render_compose(&c, static_layer, &f, values, 1));
-        TEST_ASSERT_EQUAL_INT(plain + level * 18 * 6, ink_in(fb, 8, 24, 368, 144));
-        TEST_ASSERT_EQUAL_INT(plain, ink_in(fb, 8, 24, 368, 123));
+    value_field_t boxes[] = {
+        { .x=8, .y=24, .w=360, .h=120, .font_id=FONT_96 },
+        { .x=199, .y=414, .w=705, .h=259, .font_id=FONT_256 },
+    };
+    const char *temps[] = { "21°F", "26°F" };
+    const char *names[] = { NULL, "Advisory", "Warning", "Severe" };
+    uint8_t *expected = malloc(EPD_FB_BYTES);
+    TEST_ASSERT_NOT_NULL(expected);
+    canvas_t actual, ref;
+    canvas_init(&actual, fb);
+    canvas_init(&ref, expected);
+    for (int i = 0; i < 2; ++i) {
+        value_field_t *f = &boxes[i];
+        const int y = i ? 648 : 105;
+        const int center = i ? 496 : 109;
+        for (int level = ALERT_ADVISORY; level <= ALERT_SEVERE; ++level) {
+            int w, h;
+            TEST_ASSERT_EQUAL_INT(0, font_measure(FONT_20, names[level], &w, &h));
+            value_field_t label = { .x=center - w/2, .y=y, .w=w, .h=h, .font_id=FONT_20 };
+            TEST_ASSERT_EQUAL_INT(0, render_compose(&ref, static_layer, &label, &names[level], 1));
+            f->alert_level = level;
+            TEST_ASSERT_EQUAL_INT(0, render_compose(&actual, static_layer, f, &temps[i], 1));
+            TEST_ASSERT_GREATER_THAN(0, ink_in(fb, f->x, f->y, f->x+f->w, y-4));
+            TEST_ASSERT_EQUAL_INT(0, ink_in(fb, f->x, y-4, f->x+f->w, y));
+            TEST_ASSERT_EQUAL_MEMORY(expected + y * EPD_PITCH, fb + y * EPD_PITCH,
+                                     (EPD_HEIGHT - y) * EPD_PITCH);
+        }
+        f->alert_level = ALERT_NONE;
+        TEST_ASSERT_EQUAL_INT(0, render_compose(&actual, static_layer, f, &temps[i], 1));
+        TEST_ASSERT_GREATER_THAN(0, ink_in(fb, f->x, y, f->x+f->w, y+20));
     }
+    free(expected);
+}
+
+static void test_alert_label_never_covers_ink_or_breaks_across_bands(void)
+{
+    value_field_t fields[] = {
+        { .x=8, .y=24, .w=360, .h=120, .font_id=FONT_96, .alert_level=ALERT_ADVISORY },
+        { .x=75, .y=106, .w=90, .h=28, .font_id=FONT_20 },
+    };
+    const char *values[] = { "21°F", "65°F" };
+    uint8_t *expected = malloc(EPD_FB_BYTES);
+    TEST_ASSERT_NOT_NULL(expected);
+    canvas_t ref;
+    canvas_init(&ref, expected);
+    for (int mode = 0; mode < 4; ++mode) {
+        const int count = mode == 1 ? 2 : 1;
+        fields[0].w = mode == 2 ? 160 : 360; /* too narrow for the pair */
+        fields[0].alert_level = mode == 0 ? ALERT_ADVISORY : ALERT_NONE;
+        if (mode == 3) static_layer[119 * EPD_PITCH + 100 / 8] &= ~(0x80 >> (100 & 7));
+        TEST_ASSERT_EQUAL_INT(0, render_compose(&ref, static_layer, fields, values, count));
+        fields[0].alert_level = ALERT_ADVISORY;
+        for (int y = 0; y < EPD_HEIGHT; y += 8) {
+            canvas_t band;
+            canvas_init_band(&band, fb + y * EPD_PITCH, y, 8);
+            TEST_ASSERT_EQUAL_INT(0, render_compose_band(&band, mem_reader_static, static_layer,
+                                                         fields, values, count));
+        }
+        TEST_ASSERT_EQUAL_MEMORY(expected, fb, EPD_FB_BYTES);
+    }
+    free(expected);
 }
 
 /* ---- band composition: what makes the partial-refresh path possible ----
@@ -358,9 +404,6 @@ static void test_threshold_markers_preserve_the_temperature(void)
  */
 static void test_a_band_matches_the_whole_frame_render(void)
 {
-    value_field_t fields[GOLDEN_FIELD_COUNT];
-    memcpy(fields, GOLDEN_FIELDS, sizeof(fields));
-    fields[0].alert_level = ALERT_SEVERE;
     /* A range of band heights, deliberately including awkward ones: 1 row, a prime, and more than
      * half the panel. A band taller than the panel is also covered, because a caller that sizes a
      * band from a config value could produce one. */
@@ -372,7 +415,7 @@ static void test_a_band_matches_the_whole_frame_render(void)
         canvas_t whole;
         canvas_init(&whole, fb);
         TEST_ASSERT_EQUAL_INT(0, render_compose(&whole, static_layer,
-                                                fields, GOLDEN_VALUES,
+                                                GOLDEN_FIELDS, GOLDEN_VALUES,
                                                 GOLDEN_FIELD_COUNT));
 
         /* Walk the panel in bands of `bh` rows and rebuild the frame. */
@@ -388,7 +431,7 @@ static void test_a_band_matches_the_whole_frame_render(void)
             canvas_t b;
             canvas_init_band(&b, band, y0, rows);
             TEST_ASSERT_EQUAL_INT(0, render_compose_band(&b, mem_reader_static, static_layer,
-                                                         fields, GOLDEN_VALUES,
+                                                         GOLDEN_FIELDS, GOLDEN_VALUES,
                                                          GOLDEN_FIELD_COUNT));
             memcpy(assembled + (size_t)y0 * EPD_PITCH, band, (size_t)rows * EPD_PITCH);
         }
@@ -527,7 +570,8 @@ int main(void)
     RUN_TEST(test_unrenderable_value_draws_nothing);
     RUN_TEST(test_fields_are_independent);
     RUN_TEST(test_bad_arguments_are_rejected);
-    RUN_TEST(test_threshold_markers_preserve_the_temperature);
+    RUN_TEST(test_alert_label_under_temperature);
+    RUN_TEST(test_alert_label_never_covers_ink_or_breaks_across_bands);
     RUN_TEST(test_a_band_matches_the_whole_frame_render);
     RUN_TEST(test_a_band_with_no_fields_is_pure_static_layer);
     RUN_TEST(test_band_rejects_bad_arguments);

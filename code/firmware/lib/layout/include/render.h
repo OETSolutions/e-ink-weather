@@ -37,7 +37,7 @@ typedef struct {
     char align_v;
     int  font_id;
     char kind;
-    uint8_t alert_level;  /* alert_level_t, 0 for no marker */
+    uint8_t alert_level;  /* alert_level_t, 0 for no label */
 } value_field_t;
 
 #define VALUE_KIND_TEXT 't'

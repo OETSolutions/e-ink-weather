@@ -90,7 +90,7 @@ describe('font atlas', () => {
   });
 });
 
-describe('threshold markers', () => {
+describe('temperature value layout', () => {
   const layer = createBitmap().data;
   const now = { x: 8, y: 24, w: 360, h: 120, alignH: 'L', alignV: 'T', fontId: faceIdForPx(96) };
   const coop = { ...now, x: 199, y: 414, w: 705, h: 259, fontId: faceIdForPx(256) };
@@ -105,27 +105,67 @@ describe('threshold markers', () => {
     expect(renderPage(layer, [centred], [text]).data).toEqual(left.data);
   });
 
-  for (const field of [now, coop]) {
-    it.each(['advisory', 'warning', 'severe'] as const)('keeps the ' + field.h + 'px reading intact for %s', level => {
-      const plain = renderPage(layer, [field], ['20°F']);
-      const marked = renderPage(layer, [{ ...field, alertLevel: level }], ['20°F']);
-      const count = { advisory: 1, warning: 2, severe: 3 }[level];
-      let added = 0;
-      for (let y = 0; y < plain.height; ++y) {
-        for (let x = 0; x < plain.width; ++x) {
-          if (getPx(plain, x, y) === getPx(marked, x, y)) continue;
-          expect(getPx(marked, x, y)).toBe(true);
-          expect(y).toBeGreaterThanOrEqual(field.y + field.h - 21);
-          expect(y).toBeLessThan(field.y + field.h);
-          expect(x).toBeGreaterThanOrEqual(field.x);
-          expect(x - field.x).toBeLessThan(count * 24);
-          expect((x - field.x) % 24).toBeLessThan(18);
-          added++;
-        }
-      }
-      expect(added).toBe(count * 18 * 6);
+  for (const [field, text, center, y] of [[now, '21°F', 109, 105], [coop, '26°F', 496, 648]] as const) {
+    it.each(['advisory', 'warning', 'severe'] as const)(`centres %s under ${text} only while active`, level => {
+      const actual = renderPage(layer, [{ ...field, alertLevel: level }], [text]);
+      const name = level[0]!.toUpperCase() + level.slice(1);
+      const fontId = faceIdForPx(20);
+      const { w, h } = fontMeasure(fontId, name)!;
+      const label = { ...now, x: center - Math.trunc(w / 2), y, w, h, fontId };
+      const expected = renderPage(layer, [label], [name]);
+      const below = (data: Uint8Array) => Buffer.from(data.subarray((y - 4) * PANEL_PITCH));
+      expect(below(actual.data).equals(below(expected.data))).toBe(true);
+      const plain = renderPage(layer, [field], [text]);
+      const restored = renderPage(layer, [{ ...field, alertLevel: 'none' }], [text]);
+      expect(Buffer.from(plain.data).equals(restored.data)).toBe(true);
+      expect(below(plain.data).equals(below(actual.data))).toBe(false);
     });
   }
+
+  it('restores the full reading if the pair cannot fit or artwork is in the way', () => {
+    const art = createBitmap();
+    setPx(art, 100, 119, true);
+    for (const [field, base] of [[{ ...now, w: 160 }, layer], [{ ...now, h: 86 }, layer], [now, art.data]] as const) {
+      const actual = renderPage(base, [{ ...field, alertLevel: 'advisory' }], ['21°F']);
+      expect(Buffer.from(actual.data).equals(renderPage(base, [field], ['21°F']).data)).toBe(true);
+    }
+  });
+
+  it('aligns fractional editor coordinates to device pixels before fitting the label', () => {
+    const field = { ...now, alignH: 'R', alignV: 'B', alertLevel: 'severe' as const };
+    const edited = { ...field, x: 8.8, y: 24.5, w: 360.9, h: 120.8 };
+    const render = (f: ValueField) => Buffer.from(renderPage(layer, [f], ['18°F']).data);
+    expect(render(edited).equals(render(field))).toBe(true);
+  });
+
+  it('protects adjacent readings and other labels in either drawing order', () => {
+    const alert = { ...now, alertLevel: 'advisory' as const };
+    const neighbour = { ...now, x: 75, y: 106, w: 90, h: 28, fontId: faceIdForPx(20) };
+    for (const fields of [[alert, neighbour], [neighbour, alert], [alert, alert]]) {
+      const plain = fields.map(f => ({ ...f, alertLevel: 'none' as const }));
+      const text = fields.map(f => f === alert ? '21°F' : '65°F');
+      expect(Buffer.from(renderPage(layer, fields, text).data).equals(renderPage(layer, plain, text).data)).toBe(true);
+    }
+  });
+
+  it.each(['L', 'C', 'R'])('stacks a label under a %s-aligned wind speed', alignH => {
+    const field = { ...now, fontId: faceIdForPx(40), alignH, w: 220, h: 80 };
+    const plain = renderPage(layer, [field], ['25 mph']);
+    const active = renderPage(layer, [{ ...field, alertLevel: 'warning' }], ['25 mph']);
+    const rows = (b: typeof active) => Array.from({ length: field.h }, (_, i) => {
+      const y = i + field.y;
+      const xs = Array.from({ length: field.w }, (_, j) => field.x + j).filter(x => getPx(b, x, y));
+      return xs;
+    });
+    const lines = rows(active);
+    const gap = lines.findIndex((r, i) => i && !r.length && lines[i - 1]!.length);
+    const number = lines.slice(0, gap).flat(), label = lines.slice(gap).flat();
+    expect(label.length).toBeGreaterThan(0);
+    const width = (xs: number[]) => Math.max(...xs) - Math.min(...xs) + 1;
+    const mid = (xs: number[]) => (Math.max(...xs) + Math.min(...xs)) / 2;
+    expect(Math.abs(mid(number) - mid(label))).toBeLessThan(2);
+    expect(width(number) / width(rows(plain).flat())).toBeCloseTo(15 / 16, 1);
+  });
 });
 
 /* THE TEST THIS WHOLE MODULE EXISTS FOR.

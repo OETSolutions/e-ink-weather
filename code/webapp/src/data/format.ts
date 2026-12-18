@@ -156,7 +156,7 @@ export interface PreviewValue {
 }
 
 /** Use the unrounded reading for thresholds and the edited format for the text.
- * The preview toggle simulates the strongest configured marker, including on
+ * The preview toggle simulates the strongest configured label, including on
  * cold-only rules. Simulating an alert never invents a temperature. */
 export function previewValue(
   w: { id?: string; role?: string; format?: Format; alerts?: AlertRule[] },

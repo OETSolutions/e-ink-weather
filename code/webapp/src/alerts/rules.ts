@@ -1,13 +1,4 @@
-/**
- * Alert-rule evaluation (FR-14), mirroring the firmware's lib/alerts/src/alerts.c EXACTLY.
- *
- * WHY "EXACTLY" IS THE WHOLE POINT: the config app shows whether a rule fires, and the device
- * decides whether to draw the alert bar. If the two disagree about an edge — is `100 > 100`
- * true? does an unavailable sensor alarm? — then the app tells the user one thing and the
- * panel shows another, with no error anywhere. The semantics are therefore copied, not
- * reinvented: the same strictness, the same severity ordering, the same refusal to alarm on a
- * missing reading.
- */
+/** Layout thresholds use the same comparison and severity rules as the firmware. */
 
 import type { AlertLevel, AlertOp, AlertRule } from '../model/config';
 

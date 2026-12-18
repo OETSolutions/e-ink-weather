@@ -390,7 +390,7 @@ async function mount(root: HTMLElement): Promise<void> {
   const bitBadge = el('span', { className: 'badge' }, '1-bit, no greys');
   const alertToggle = el('label', { className: 'toggle' }) as HTMLLabelElement;
   const alertBox = el('input', { type: 'checkbox' }) as HTMLInputElement;
-  alertToggle.append(alertBox, el('span', {}, 'Preview a firing alert'));
+  alertToggle.append(alertBox, el('span', {}, 'Preview alert labels'));
   const saveBtn = button('Save to device', () => void doSave());
 
   /* ---- adding and removing entities and dividers ----

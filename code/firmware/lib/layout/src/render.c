@@ -20,6 +20,17 @@ static int offset_v(char a, int box_h, int line_h)
     return 0;                       /* 'T' and anything unrecognised */
 }
 
+typedef struct { int x, y, w, h; } rect_t;
+typedef struct {
+    rect_t ink, group;
+    int number_x;
+    value_field_t label;
+} alert_layout_t;
+
+/* Scale only active readings to 15/16, between the coarse atlas sizes.
+ * Map ink forward so even a one-pixel stroke survives. */
+static int reduced(int d) { return (d * 15 + 8) / 16; }
+
 /* Stamp one glyph, clipped to the field box, painting only INK.
  *
  * White pixels are deliberately skipped rather than written: the static layer underneath
@@ -38,7 +49,7 @@ static int offset_v(char a, int box_h, int line_h)
  * so a scaled glyph that overflows its box is truncated cleanly rather than writing outside it. */
 static void blit_glyph_clipped(canvas_t *c, int gx, int gy,
                                const uint8_t *bits, int w, int h, int k,
-                               const value_field_t *f)
+                               const value_field_t *f, const alert_layout_t *a)
 {
     if (!bits) return;              /* blank glyph (space): nothing to draw */
     if (k < 1) k = 1;
@@ -54,10 +65,10 @@ static void blit_glyph_clipped(canvas_t *c, int gx, int gy,
             const int bx = gx + sx * k;
             const int by = gy + sy * k;
             for (int dy = 0; dy < k; dy++) {
-                const int py = by + dy;
+                const int py = a ? a->group.y + reduced(by + dy - a->ink.y) : by + dy;
                 if (py < y0 || py >= y1) continue;
                 for (int dx = 0; dx < k; dx++) {
-                    const int px = bx + dx;
+                    const int px = a ? a->number_x + reduced(bx + dx - a->ink.x) : bx + dx;
                     if (px < x0 || px >= x1) continue;
                     canvas_set_px(c, px, py, 1);
                 }
@@ -107,35 +118,20 @@ static void draw_icon(canvas_t *c, const value_field_t *f, const char *code)
     }
 }
 
-/* One, two or three dashes for advisory, warning or severe. Use the free
- * space below the glyphs, or above if the box clips the descenders. Never
- * shrink, shift or overprint the reading to fit a marker. Mirrors render.ts. */
-static void draw_alert(canvas_t *c, const value_field_t *f, int top, int bottom)
-{
-    const int count = f->alert_level;
-    if (count < ALERT_ADVISORY || count > ALERT_SEVERE) return;
-    const int units = 4 * count - 1;
-    int size = f->h / 16;
-    if (size < 1) size = 1;
-    if (size > 6) size = 6;
-    if (size > f->w / units) size = f->w / units;
-    const int below = f->y + f->h - bottom;
-    const int above = top - f->y;
-    const int under = below > size || below >= above;
-    const int room = under ? below : above;
-    if (size >= room) size = room - 1;
-    if (size <= 0) return;
+typedef struct { int x, baseline, k; } text_layout_t;
 
-    const int gap = room >= 2 * size ? size : room - size;
-    const int y = under ? bottom + gap : top - gap - size;
-    const int x = f->x + offset_h(f->align_h, f->w, units * size);
-    for (int i = 0; i < count; ++i)
-        for (int dy = 0; dy < size; ++dy)
-            for (int dx = 0; dx < 3 * size; ++dx)
-                canvas_set_px(c, x + i * 4 * size + dx, y + dy, 1);
+static int layout_text(const value_field_t *f, const char *s, text_layout_t *t)
+{
+    int w, h;
+    if (font_measure(f->font_id, s, &w, &h)) return 0;
+    /* Atlas metrics are in base pixels, including on upscaled faces. */
+    t->k = font_scale(f->font_id);
+    t->x = f->x + offset_h(f->align_h, f->w, w * t->k);
+    t->baseline = f->y + offset_v(f->align_v, f->h, h * t->k) + font_ascent(f->font_id) * t->k;
+    return 1;
 }
 
-static void draw_field(canvas_t *c, const value_field_t *f, const char *s)
+static void draw_field(canvas_t *c, const value_field_t *f, const char *s, const alert_layout_t *a)
 {
     if (!s || !*s) return;          /* nothing to show: leave the static layer intact */
 
@@ -146,26 +142,11 @@ static void draw_field(canvas_t *c, const value_field_t *f, const char *s)
         return;
     }
 
+    text_layout_t t;
+    if (!layout_text(f, s, &t)) return;
     font_id_t font = (font_id_t)f->font_id;
-    int text_w = 0, line_h = 0;
-    if (font_measure(font, s, &text_w, &line_h) != 0) {
-        return;                     /* a character with no glyph: draw nothing, do not guess */
-    }
-
-    /* EVERY metric from fonts.c is in BASE pixels; the face's drawn size is base * k. Scaling
-     * them here, in the one place the layout is computed, is what makes an upscaled face behave
-     * exactly like a rasterised one — the pen, the line box and the baseline are all in drawn
-     * pixels, and the blitter expands each source pixel to match. */
-    const int k = font_scale(font);
-    text_w *= k;
-    line_h *= k;
-
-    /* The pen origin is the top-left of the line box. Glyph ink is then placed relative to
-     * the baseline, which is where the per-glyph bearings come in — placing glyphs by their
-     * ink box alone would float a '.' at the top of the line instead of on the baseline. */
-    int pen_x = f->x + offset_h(f->align_h, f->w, text_w);
-    int pen_y = f->y + offset_v(f->align_v, f->h, line_h);
-    int baseline = pen_y + font_ascent(font) * k;
+    int pen_x = t.x;
+    const int k = t.k, baseline = t.baseline;
 
     /* Walk by UTF-8 CHARACTER and use the CODEPOINT API.
      *
@@ -173,7 +154,6 @@ static void draw_field(canvas_t *c, const value_field_t *f, const char *s)
      * find a multi-byte glyph: the char API is one byte, so it would read the NEXT byte in
      * memory looking for a continuation and fail. The degree sign (U+00B0) is two bytes, and
      * "68.4°F" would have drawn as "68.4" with the unit silently missing. */
-    int top = f->y + f->h, bottom = f->y;
     const char *p = s;
     while (*p) {
         const unsigned cp = font_utf8_next(&p);
@@ -182,13 +162,126 @@ static void draw_field(canvas_t *c, const value_field_t *f, const char *s)
         int w = 0, h = 0, bx = 0, by = 0;
         if (font_glyph_cp(font, cp, &bits, &w, &h) != 0) break;
         if (font_bearing_cp(font, cp, &bx, &by) != 0) break;
-        const int gy = baseline + by * k;
-        if (h && gy < top) top = gy;
-        if (h && gy + h * k > bottom) bottom = gy + h * k;
-        blit_glyph_clipped(c, pen_x + bx * k, gy, bits, w, h, k, f);
+        blit_glyph_clipped(c, pen_x + bx * k, baseline + by * k, bits, w, h, k, f, a);
         pen_x += font_advance_cp(font, cp) * k;
     }
-    draw_alert(c, f, top, bottom);
+}
+
+/* Use the actual glyph bounds. The atlas line box includes leading and
+ * descender space, which can exceed the entire widget on the larger faces. */
+static int ink_bounds(const value_field_t *f, const char *s, rect_t *ink)
+{
+    if (!s || !*s) return 0;
+    if (f->kind == VALUE_KIND_ICON) {
+        *ink = (rect_t){ f->x, f->y, f->w, f->h };
+        return 1;
+    }
+    text_layout_t t;
+    if (!layout_text(f, s, &t)) return 0;
+    int right = 0, bottom = 0, found = 0;
+    while (*s) {
+        const unsigned cp = font_utf8_next(&s);
+        const uint8_t *bits;
+        int w, h, bx, by;
+        if (font_glyph_cp(f->font_id, cp, &bits, &w, &h) ||
+            font_bearing_cp(f->font_id, cp, &bx, &by)) return 0;
+        if (w && h) {
+            const int x = t.x + bx * t.k, y = t.baseline + by * t.k;
+            if (!found || x < ink->x) ink->x = x;
+            if (!found || y < ink->y) ink->y = y;
+            if (!found || x + w * t.k > right) right = x + w * t.k;
+            if (!found || y + h * t.k > bottom) bottom = y + h * t.k;
+            found = 1;
+        }
+        t.x += font_advance_cp(f->font_id, cp) * t.k;
+    }
+    if (!found) return 0;
+    ink->w = right - ink->x;
+    ink->h = bottom - ink->y;
+    return 1;
+}
+
+static int clamp(int v, int lo, int hi)
+{
+    return v < lo ? lo : v > hi ? hi : v;
+}
+
+/* Centre the label under the digits, keeping the pair close to the original
+ * reading's centre. If a smaller label can't fit, leave the reading alone. */
+static const char *alert_layout(const value_field_t *f, const char *s, alert_layout_t *a)
+{
+    static const char *const names[] = { NULL, "Advisory", "Warning", "Severe" };
+    if (!f->alert_level || f->alert_level > ALERT_SEVERE ||
+        f->kind == VALUE_KIND_ICON || !ink_bounds(f, s, &a->ink)) return NULL;
+    const char *name = names[f->alert_level];
+    const int nw = reduced(a->ink.w - 1) + 1, nh = reduced(a->ink.h - 1) + 1;
+    const int gap = nh >= 60 ? 4 : 2;
+    for (int font = font_px(f->font_id) >= 64 ? FONT_20 : FONT_16; font >= FONT_16; --font) {
+        int w, h;
+        if (font_measure(font, name, &w, &h)) continue;
+        const int width = nw > w ? nw : w, height = nh + gap + h;
+        if (width > f->w || height > f->h) continue;
+        const int x = clamp(a->ink.x + (a->ink.w - width) / 2, f->x, f->x + f->w - width);
+        const int y = clamp(a->ink.y + (a->ink.h - height) / 2, f->y, f->y + f->h - height);
+        if (x < 0 || y < 0 || x + width > EPD_WIDTH || y + height > EPD_HEIGHT) continue;
+        a->group = (rect_t){ x, y, width, height };
+        a->number_x = x + (width - nw) / 2;
+        a->label = (value_field_t){ .x=x + (width - w) / 2, .y=y + nh + gap,
+                                    .w=w, .h=h, .font_id=font };
+        return name;
+    }
+    return NULL;
+}
+
+static int overlaps(rect_t a, rect_t b)
+{
+    return a.x < b.x + b.w && a.x + a.w > b.x && a.y < b.y + b.h && a.y + a.h > b.y;
+}
+
+/* Check both possible positions of each neighbour. A blocked neighbour will
+ * revert to full size. Read across band boundaries so every band reaches the
+ * same decision, even when only one row of the label touches artwork. */
+static int group_clear(rect_t g, render_read_fn read, void *ctx, const value_field_t *fields,
+                       const char *const *values, int n, int self)
+{
+    const int left = g.x < 3 ? 0 : g.x - 3, top = g.y < 3 ? 0 : g.y - 3;
+    const int right = clamp(g.x + g.w + 3, 0, EPD_WIDTH);
+    const int bottom = clamp(g.y + g.h + 3, 0, EPD_HEIGHT);
+    const rect_t area = { left, top, right - left, bottom - top };
+    for (int j = 0; j < n; ++j) {
+        const value_field_t *f = &fields[j];
+        if (j == self || !overlaps(area, (rect_t){ f->x, f->y, f->w, f->h })) continue;
+        rect_t ink;
+        if (ink_bounds(f, values[j], &ink) && overlaps(area, ink)) return 0;
+        alert_layout_t other;
+        if (alert_layout(f, values[j], &other) && overlaps(area, other.group)) return 0;
+    }
+    uint8_t row[EPD_PITCH];
+    const int bytes = (right + 7) / 8 - left / 8;
+    for (int y = top; y < bottom; ++y) {
+        if (read(ctx, y * EPD_PITCH + left / 8, row, bytes)) return -1;
+        /* Ignore pixels outside the margin in the first and last packed bytes. */
+        row[0] |= (uint8_t)~(0xffu >> (left & 7));
+        if (right & 7) row[bytes - 1] |= 0xffu >> (right & 7);
+        for (int b = 0; b < bytes; ++b) if (row[b] != 0xff) return 0;
+    }
+    return 1;
+}
+
+static int draw_fields(canvas_t *c, render_read_fn read, void *ctx,
+                       const value_field_t *fields, const char *const *values, int n)
+{
+    for (int i = 0; i < n; ++i) {
+        const value_field_t *f = &fields[i];
+        if (f->y >= c->y_off + c->h || f->y + f->h <= c->y_off) continue;
+        alert_layout_t a;
+        const char *name = alert_layout(f, values[i], &a);
+        const int show = name ? group_clear(a.group, read, ctx, fields, values, n, i) : 0;
+        if (show < 0) return -1;
+        draw_field(c, f, values[i], show ? &a : NULL);
+        if (show) draw_field(c, &a.label, name, NULL);
+    }
+    return 0;
 }
 
 int render_compose_stream(canvas_t *c, render_read_fn read, void *ctx,
@@ -210,10 +303,7 @@ int render_compose_stream(canvas_t *c, render_read_fn read, void *ctx,
         memcpy(c->px + off, window, n);
     }
 
-    for (int i = 0; i < n_fields; i++) {
-        draw_field(c, &fields[i], values[i]);
-    }
-    return 0;
+    return draw_fields(c, read, ctx, fields, values, n_fields);
 }
 
 int render_compose_band(canvas_t *c, render_read_fn read, void *ctx,
@@ -240,13 +330,8 @@ int render_compose_band(canvas_t *c, render_read_fn read, void *ctx,
         memcpy(c->px + off, window, n);
     }
 
-    /* Every field is drawn, whatever its y. canvas_set_px() ignores rows outside the band, so a
-     * band that contains none of a field's box simply drops it — no clipping logic is duplicated
-     * here, and a field straddling a band boundary is drawn correctly by BOTH bands. */
-    for (int i = 0; i < n_fields; i++) {
-        draw_field(c, &fields[i], values[i]);
-    }
-    return 0;
+    /* Layout uses panel coordinates even when a band contains just part of a label. */
+    return draw_fields(c, read, ctx, fields, values, n_fields);
 }
 
 /* Adapter so the in-memory path shares one implementation with the streaming path. */

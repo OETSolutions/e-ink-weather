@@ -492,7 +492,7 @@ static void build_fields(page_render_t *p, const value_sources_t *src,
         p->has_value[nf] = value_format_widget_rendered(w, src, ids, n_ids, now, &v,
                                                         &p->rendered_number[nf],
                                                         p->values[nf], sizeof(p->values[nf]));
-        /* Evaluate the unrounded reading. Keep the marker in the field so the previous
+        /* Evaluate the unrounded reading. Keep the label in the field so the previous
          * frame also retains its own severity for differential refreshes. */
         f->alert_level = value_widget_alert_level(w, &v);
         p->readings[nf] = v.value;

@@ -54,7 +54,7 @@ describe('preview with device-resolved values (FR-27)', () => {
       .toEqual({ text: '27.4°F', level: 'advisory' });
   });
 
-  it('applies the firmware rule limit to live and simulated markers', () => {
+  it('applies the firmware rule limit to live and simulated labels', () => {
     const advisory = { op: 'lte', threshold: 32, level: 'advisory' } as const;
     const w = dyn({ alerts: [...Array(6).fill(advisory), { ...advisory, level: 'severe' }] });
     for (const simulate of [false, true]) {
@@ -62,7 +62,7 @@ describe('preview with device-resolved values (FR-27)', () => {
     }
   });
 
-  it('simulates the strongest marker without replacing the reading', () => {
+  it('simulates the strongest label without replacing the reading', () => {
     expect(previewValue(cold, { w1: { text: '65°F', value: 65 } }, true))
       .toEqual({ text: '65°F', level: 'severe' });
     expect(previewValue(cold, {}, true)).toEqual({ text: '--°F', level: 'severe' });
