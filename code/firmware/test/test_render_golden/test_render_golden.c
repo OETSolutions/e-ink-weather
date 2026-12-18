@@ -4,6 +4,7 @@
 #include "unity.h"
 #include "canvas.h"
 #include "render.h"
+#include "alerts.h"
 #include "fonts.h"
 #include "default_layout.h"   /* shared layout spec: tools/ is on the test include path */
 
@@ -322,6 +323,27 @@ static void test_golden_image_of_default_layout(void)
     TEST_ASSERT_EQUAL_MEMORY(golden, fb, EPD_FB_BYTES);
 }
 
+/* Same geometry as the editor test. Each dash adds exactly 18 x 6 pixels,
+ * with the existing number, degree sign and unit untouched. */
+static void test_threshold_markers_preserve_the_temperature(void)
+{
+    value_field_t f = { .x = 8, .y = 24, .w = 360, .h = 120,
+                        .align_h = 'L', .align_v = 'T', .font_id = FONT_96 };
+    const char *values[] = { "20°F" };
+    canvas_t c;
+    canvas_init(&c, fb);
+    TEST_ASSERT_EQUAL_INT(0, render_compose(&c, static_layer, &f, values, 1));
+    const int plain = ink_in(fb, 8, 24, 368, 144);
+    TEST_ASSERT_GREATER_THAN(0, plain);
+
+    for (int level = ALERT_ADVISORY; level <= ALERT_SEVERE; level++) {
+        f.alert_level = level;
+        TEST_ASSERT_EQUAL_INT(0, render_compose(&c, static_layer, &f, values, 1));
+        TEST_ASSERT_EQUAL_INT(plain + level * 18 * 6, ink_in(fb, 8, 24, 368, 144));
+        TEST_ASSERT_EQUAL_INT(plain, ink_in(fb, 8, 24, 368, 123));
+    }
+}
+
 /* ---- band composition: what makes the partial-refresh path possible ----
  *
  * `epd_write_frame_partial(prev, next)` needs BOTH frames at once, and two 78,200-byte frames do
@@ -336,6 +358,9 @@ static void test_golden_image_of_default_layout(void)
  */
 static void test_a_band_matches_the_whole_frame_render(void)
 {
+    value_field_t fields[GOLDEN_FIELD_COUNT];
+    memcpy(fields, GOLDEN_FIELDS, sizeof(fields));
+    fields[0].alert_level = ALERT_SEVERE;
     /* A range of band heights, deliberately including awkward ones: 1 row, a prime, and more than
      * half the panel. A band taller than the panel is also covered, because a caller that sizes a
      * band from a config value could produce one. */
@@ -347,7 +372,7 @@ static void test_a_band_matches_the_whole_frame_render(void)
         canvas_t whole;
         canvas_init(&whole, fb);
         TEST_ASSERT_EQUAL_INT(0, render_compose(&whole, static_layer,
-                                                GOLDEN_FIELDS, GOLDEN_VALUES,
+                                                fields, GOLDEN_VALUES,
                                                 GOLDEN_FIELD_COUNT));
 
         /* Walk the panel in bands of `bh` rows and rebuild the frame. */
@@ -363,7 +388,7 @@ static void test_a_band_matches_the_whole_frame_render(void)
             canvas_t b;
             canvas_init_band(&b, band, y0, rows);
             TEST_ASSERT_EQUAL_INT(0, render_compose_band(&b, mem_reader_static, static_layer,
-                                                         GOLDEN_FIELDS, GOLDEN_VALUES,
+                                                         fields, GOLDEN_VALUES,
                                                          GOLDEN_FIELD_COUNT));
             memcpy(assembled + (size_t)y0 * EPD_PITCH, band, (size_t)rows * EPD_PITCH);
         }
@@ -502,6 +527,7 @@ int main(void)
     RUN_TEST(test_unrenderable_value_draws_nothing);
     RUN_TEST(test_fields_are_independent);
     RUN_TEST(test_bad_arguments_are_rejected);
+    RUN_TEST(test_threshold_markers_preserve_the_temperature);
     RUN_TEST(test_a_band_matches_the_whole_frame_render);
     RUN_TEST(test_a_band_with_no_fields_is_pure_static_layer);
     RUN_TEST(test_band_rejects_bad_arguments);

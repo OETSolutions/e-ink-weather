@@ -12,7 +12,7 @@
  *
  * WHY THIS RATHER THAN LETTING THE APP FETCH AND FORMAT ITSELF: a second implementation of
  * value resolution in TypeScript would drift from the firmware's — the fallback rules, the
- * decimals default, the alert replacement and the HA slot indexing are all subtle, and the
+ * decimals default and the HA slot indexing are all subtle, and the
  * preview's whole purpose is to be trustworthy about what the panel will show (NFR-4). It also
  * cannot work in the embedded case: the app is served BY the device, so the browser and the
  * device share an origin but the browser has no OWM key and, on the setup network, no internet.
@@ -48,8 +48,7 @@ typedef struct {
      * refresh".
      *
      * WHY `rendered_number` IS REPORTED RATHER THAN INFERRED BY THE EDITOR. `text` is a plain
-     * number rendering only in SOME of the cases that reach the glass: a firing alert replaces the
-     * reading with a level word, a text reading (a condition, a binary sensor's "on"/"off") has no
+     * number rendering even when a threshold fires. A text reading (a condition, a binary sensor's "on"/"off") has no
      * number to format, a weather icon binding carries the raw OWM code, and a failed fetch shows
      * the widget's own fallback. Re-formatting `value` in any of those would put a number on screen
      * where the panel has a word — a preview that contradicts the glass, which is the failure NFR-4

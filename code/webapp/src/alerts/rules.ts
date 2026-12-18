@@ -13,7 +13,7 @@ import type { AlertLevel, AlertOp, AlertRule } from '../model/config';
 
 /* Severity ORDER, matching the C enum: none < advisory < warning < severe. The comparison in
  * evaluateAlerts depends on this being the numeric order, so it is stated once, here. */
-const SEVERITY: Record<AlertLevel, number> = {
+export const SEVERITY: Record<AlertLevel, number> = {
   none: 0,
   advisory: 1,
   warning: 2,

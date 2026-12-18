@@ -238,9 +238,10 @@ static void test_product_without_alerts_does_not_render_a_found_alert(void)
     TEST_ASSERT_EQUAL_STRING("Alerts unavailable on this product", buf);
 }
 
-/* THRESHOLD RULES ARE THE WHOLE POINT OF THE ALERT WIDGET. A reading past the threshold
- * replaces the number with the severity word. */
-static void test_threshold_rule_replaces_the_reading(void)
+/* THRESHOLD RULES SELECT AN ALERT LEVEL; THEY DO NOT REPLACE THE READING. The formatted number
+ * and its raw value remain available to the renderer and API, while severity is evaluated apart
+ * from presentation. */
+static void test_threshold_rule_keeps_the_reading(void)
 {
     layout_widget_t w = mk(BIND_OWM_CURRENT);
     w.binding.owm_field = OWM_F_TEMP;
@@ -253,8 +254,14 @@ static void test_threshold_rule_replaces_the_reading(void)
     const char *hot = "{\"main\":{\"temp\":104.5,\"humidity\":10},\"wind\":{},\"dt\":1}";
     value_sources_t src = { .owm_current = hot };
     char ids[1][48]; char buf[64]; datasrc_value_t v;
-    TEST_ASSERT_EQUAL_INT(1, value_format_widget(&w, &src, ids, 0, 0, &v, buf, sizeof(buf)));
-    TEST_ASSERT_EQUAL_STRING("severe", buf);
+    int rendered = -1;
+    TEST_ASSERT_EQUAL_INT(1, value_format_widget_rendered(&w, &src, ids, 0, 0, &v, &rendered,
+                                                          buf, sizeof(buf)));
+    TEST_ASSERT_EQUAL_STRING("104.5", buf);
+    TEST_ASSERT_EQUAL_INT(1, rendered);
+    TEST_ASSERT_EQUAL_INT(DATASRC_OK, v.status);
+    TEST_ASSERT_FLOAT_WITHIN(1e-6, 104.5, v.value);
+    TEST_ASSERT_EQUAL_INT(ALERT_SEVERE, value_widget_alert_level(&w, &v));
 }
 
 /* AN UNAVAILABLE READING MUST NEVER RAISE AN ALARM. A "not equal to 0" rule is the trap: every
@@ -273,9 +280,10 @@ static void test_unavailable_reading_never_raises_an_alert(void)
     char ids[1][48]; char buf[64]; datasrc_value_t v;
     TEST_ASSERT_EQUAL_INT(0, value_format_widget(&w, &src, ids, 0, 0, &v, buf, sizeof(buf)));
     TEST_ASSERT_EQUAL_STRING("--", buf);
+    TEST_ASSERT_EQUAL_INT(ALERT_NONE, value_widget_alert_level(&w, &v));
 }
 
-/* The most severe firing rule wins, regardless of order. */
+/* The most severe firing rule wins, regardless of order, without changing the displayed number. */
 static void test_most_severe_rule_wins(void)
 {
     layout_widget_t w = mk(BIND_OWM_CURRENT);
@@ -288,13 +296,19 @@ static void test_most_severe_rule_wins(void)
     const char *t = "{\"main\":{\"temp\":25,\"humidity\":10},\"wind\":{},\"dt\":1}";
     value_sources_t src = { .owm_current = t };
     char ids[1][48]; char buf[64]; datasrc_value_t v;
-    value_format_widget(&w, &src, ids, 0, 0, &v, buf, sizeof(buf));
-    TEST_ASSERT_EQUAL_STRING("severe", buf);
+    int rendered = -1;
+    TEST_ASSERT_EQUAL_INT(1, value_format_widget_rendered(&w, &src, ids, 0, 0, &v, &rendered,
+                                                          buf, sizeof(buf)));
+    TEST_ASSERT_EQUAL_STRING("25.0", buf);
+    TEST_ASSERT_EQUAL_INT(1, rendered);
+    TEST_ASSERT_FLOAT_WITHIN(1e-6, 25.0, v.value);
+    TEST_ASSERT_EQUAL_INT(ALERT_SEVERE, value_widget_alert_level(&w, &v));
 }
 
 /* HA values come back as ONE '|'-separated line for the whole page, so the SECOND HA widget
- * reads the SECOND token. Using a widget-local list would make every HA widget show the same
- * entity's value. */
+ * reads the SECOND token. These are the default layout's real hallway/coop slots: 65 °F inside
+ * raises no cold alert, while 27.4 °F in the coop raises an advisory. Neither alert may replace
+ * its formatted number or raw reading. */
 static void test_ha_widgets_read_their_own_token(void)
 {
     layout_widget_t w[2];
@@ -302,6 +316,18 @@ static void test_ha_widgets_read_their_own_token(void)
     strcpy(w[0].binding.entity_id, "sensor.upstairs_hallway_temperature");
     w[1] = mk(BIND_HA);
     strcpy(w[1].binding.entity_id, "sensor.64b708cfe0fc_sensor_2_temperature_f");
+
+    for (int i = 0; i < 2; ++i) {
+        w[i].format.decimals = 0;
+        strcpy(w[i].format.suffix, "\xc2\xb0""F");
+        w[i].n_rules = 2;
+        w[i].rules[0].op = ALERT_OP_LTE;
+        w[i].rules[0].threshold = 32;
+        w[i].rules[0].level = ALERT_ADVISORY;
+        w[i].rules[1].op = ALERT_OP_LTE;
+        w[i].rules[1].threshold = 20;
+        w[i].rules[1].level = ALERT_SEVERE;
+    }
 
     char ids[LAYOUT_MAX_FIELDS][48];
     int needed = 0;
@@ -311,16 +337,34 @@ static void test_ha_widgets_read_their_own_token(void)
     TEST_ASSERT_EQUAL_STRING("sensor.upstairs_hallway_temperature", ids[0]);
     TEST_ASSERT_EQUAL_STRING("sensor.64b708cfe0fc_sensor_2_temperature_f", ids[1]);
 
-    value_sources_t src = { .ha_line = "68.4|41.2" };
-    w[0].format.decimals = 1;
-    w[1].format.decimals = 1;
-    char buf[64];
-
-    value_format_widget(&w[0], &src, ids, n_ids, 0, NULL, buf, sizeof(buf));
-    TEST_ASSERT_EQUAL_STRING("68.4", buf);
-
-    value_format_widget(&w[1], &src, ids, n_ids, 0, NULL, buf, sizeof(buf));
-    TEST_ASSERT_EQUAL_STRING("41.2", buf);
+    const struct {
+        const char *line;
+        int slot;
+        double raw;
+        const char *text;
+        alert_level_t level;
+    } cases[] = {
+        { "65|27.4", 0, 65, "65°F", ALERT_NONE },
+        { "65|27.4", 1, 27.4, "27°F", ALERT_ADVISORY },
+        { "20|0", 0, 20, "20°F", ALERT_SEVERE },
+        { "20|0", 1, 0, "0°F", ALERT_SEVERE },
+        { "|20.1", 1, 20.1, "20°F", ALERT_ADVISORY },
+        { "32.1|32", 0, 32.1, "32°F", ALERT_NONE },
+        { "32.1|32", 1, 32, "32°F", ALERT_ADVISORY },
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        value_sources_t src = { .ha_line = cases[i].line };
+        const layout_widget_t *widget = &w[cases[i].slot];
+        char buf[64];
+        datasrc_value_t v;
+        int rendered = -1;
+        TEST_ASSERT_EQUAL_INT(1, value_format_widget_rendered(widget, &src, ids, n_ids, 0,
+                                                              &v, &rendered, buf, sizeof(buf)));
+        TEST_ASSERT_EQUAL_STRING(cases[i].text, buf);
+        TEST_ASSERT_EQUAL_INT(1, rendered);
+        TEST_ASSERT_FLOAT_WITHIN(1e-6, cases[i].raw, v.value);
+        TEST_ASSERT_EQUAL_INT(cases[i].level, value_widget_alert_level(widget, &v));
+    }
 }
 
 /* An HA sensor reporting "unavailable" must show the fallback, not 0.0. */
@@ -362,11 +406,12 @@ static void test_ha_text_state_renders_its_word_without_a_suffix(void)
 
     /* A threshold rule cannot fire on a word — there is no magnitude to compare. */
     w.n_rules = 1;
-    w.rules[0].op = ALERT_OP_GT;
-    w.rules[0].threshold = 0;
+    w.rules[0].op = ALERT_OP_LTE;
+    w.rules[0].threshold = 32;
     w.rules[0].level = ALERT_SEVERE;
     value_format_widget(&w, &src, ids, n_ids, 0, &v, buf, sizeof(buf));
-    TEST_ASSERT_EQUAL_STRING("off", buf);      /* not "severe" */
+    TEST_ASSERT_EQUAL_STRING("off", buf);
+    TEST_ASSERT_EQUAL_INT(ALERT_NONE, value_widget_alert_level(&w, &v));
 }
 
 /* A page that binds the same entity twice must ask HA for it ONCE — the template response is
@@ -437,11 +482,12 @@ static void test_daily_binding_to_a_nonsense_field_falls_back(void)
  *
  * THE EDITOR RE-FORMATS A READING LOCALLY after the user edits the decimals or affixes, so that a
  * format edit shows up without a save and a repaint. It may do that ONLY when the drawn text really
- * IS that reading's plain rendering — a firing alert shows a level word, a text reading shows a
- * condition or a sensor state, an icon binding shows the OWM code, and a failed fetch shows the
- * widget's fallback. Re-format in any of those and the editor draws a number over a box the panel
- * paints a word in. The firmware is the only party that knows which branch ran, so it reports it —
- * the editor could not infer it, since a fallback of "72.5" is indistinguishable from a reading.
+ * IS that reading's plain rendering — a text reading shows a condition or a sensor state, an icon
+ * binding shows the OWM code, and a failed fetch shows the widget's fallback. Re-format in any of
+ * those and the editor draws a number over a box the panel paints a word in. A firing threshold
+ * alert is different: its level is evaluated separately and its numeric reading stays formatted.
+ * The firmware is the only party that knows which branch ran, so it reports it — the editor could
+ * not infer it, since a fallback of "72.5" is indistinguishable from a reading.
  */
 
 static void test_a_number_rendering_is_flagged_as_one(void)
@@ -484,12 +530,13 @@ static void test_an_icon_code_is_not_flagged_as_a_number(void)
     TEST_ASSERT_EQUAL_INT(0, rendered);
 }
 
-/* A FIRING ALERT REPLACES THE READING WITH A WORD, so this is the case where a naive
- * "value is finite, re-format it" would draw a temperature over the alarm. */
-static void test_an_alert_word_is_not_flagged_as_a_number(void)
+/* A FIRING ALERT DOES NOT REPLACE THE READING. The formatted number remains on the glass and is
+ * reported as such; the independently evaluated level can drive styling without hiding the value. */
+static void test_an_alerted_reading_is_still_a_rendered_number(void)
 {
     layout_widget_t w = mk(BIND_OWM_CURRENT);
     w.binding.owm_field = OWM_F_TEMP;
+    w.format.decimals = 1;
     w.n_rules = 1;
     w.rules[0].op = ALERT_OP_GT;
     w.rules[0].threshold = 60;
@@ -497,9 +544,13 @@ static void test_an_alert_word_is_not_flagged_as_a_number(void)
     value_sources_t src = { .owm_current = CURRENT };
     char ids[1][48]; char buf[64];
     int rendered = -1;
-    TEST_ASSERT_EQUAL_INT(1, value_format_widget_rendered(&w, &src, ids, 0, 0, NULL, &rendered, buf, sizeof(buf)));
-    TEST_ASSERT_EQUAL_STRING("severe", buf);
-    TEST_ASSERT_EQUAL_INT(0, rendered);
+    datasrc_value_t v;
+    TEST_ASSERT_EQUAL_INT(1, value_format_widget_rendered(&w, &src, ids, 0, 0, &v, &rendered,
+                                                          buf, sizeof(buf)));
+    TEST_ASSERT_EQUAL_STRING("72.3", buf);
+    TEST_ASSERT_EQUAL_INT(1, rendered);
+    TEST_ASSERT_FLOAT_WITHIN(1e-6, 72.28, v.value);
+    TEST_ASSERT_EQUAL_INT(ALERT_SEVERE, value_widget_alert_level(&w, &v));
 }
 
 /* A MISSING SOURCE SHOWS THE FALLBACK, which the user may have set to anything — including
@@ -619,7 +670,7 @@ int main(void)
     RUN_TEST(test_alert_bar_says_so_when_the_product_cannot_alert);
     RUN_TEST(test_product_without_alerts_does_not_render_a_found_alert);
     RUN_TEST(test_degradation_message_fits_the_render_buffer);
-    RUN_TEST(test_threshold_rule_replaces_the_reading);
+    RUN_TEST(test_threshold_rule_keeps_the_reading);
     RUN_TEST(test_unavailable_reading_never_raises_an_alert);
     RUN_TEST(test_most_severe_rule_wins);
     RUN_TEST(test_ha_widgets_read_their_own_token);
@@ -632,7 +683,7 @@ int main(void)
     RUN_TEST(test_a_number_rendering_is_flagged_as_one);
     RUN_TEST(test_a_text_reading_is_not_flagged_as_a_number);
     RUN_TEST(test_an_icon_code_is_not_flagged_as_a_number);
-    RUN_TEST(test_an_alert_word_is_not_flagged_as_a_number);
+    RUN_TEST(test_an_alerted_reading_is_still_a_rendered_number);
     RUN_TEST(test_a_fallback_is_not_flagged_as_a_number);
     RUN_TEST(test_the_flag_does_not_change_what_is_drawn);
     RUN_TEST(test_time_stamp_renders_as_a_bare_string);

@@ -162,7 +162,7 @@ static struct page_values_s {
     /* The RAW reading, so the endpoint can report it and the editor can re-format after a format
      * edit without waiting for a save (see api_value_t). Recorded only when the rendered string IS
      * this number's plain rendering — the caller decides that from the branch value_format_widget()
-     * took, because only that function knows whether an alert word, a text reading, an icon code or
+     * took, because only that function knows whether a text reading, an icon code or
      * a fallback was drawn instead. A DOUBLE, not a float: the editor reproduces the device's digits
      * via printf's exact rounding rule, and a float would round-trip the value with a different
      * precision than the device held — reintroducing, in a new place, the preview/panel divergence
@@ -711,7 +711,7 @@ static esp_err_t h_status(httpd_req_t *req)
  * with real fetched data. The device is the only party that HAS it — it holds the OWM key and
  * the HA token, it already fetched the documents, and value_format_widget() is the exact code
  * that decides the string on the glass. A TypeScript reimplementation would drift on the subtle
- * parts (fallback, decimals default, alert replacement, HA slot indexing), and in the embedded
+ * parts (fallback, decimals default, HA slot indexing), and in the embedded
  * case the browser has neither the credentials nor, on the setup network, any internet.
  *
  * `?page=N` SELECTS WHICH PAGE'S VALUES TO RETURN. The device rotates on its own schedule, so

@@ -31,6 +31,7 @@ import {
 import { renderPage, fontMeasure, type ValueField } from './render';
 import { fontIdFor, faceIdForPx } from './face';
 import { isIconWidget } from './widget-kind';
+import type { PreviewValue } from '../data/format';
 import type { Bitmap } from './bitmap';
 
 /** The grid widgets snap to, in panel pixels. 8 is fine enough to place anything and coarse
@@ -44,7 +45,7 @@ export const MIN_H = 24;
 export interface EditorState {
   page: Page;
   /** What each widget's bound value currently reads, for the live preview. */
-  values: Record<string, string>;
+  values: Record<string, PreviewValue>;
   /** What is selected: a value box, a divider, or nothing. */
   selection?: Selection;
 }
@@ -191,11 +192,12 @@ export function attachEditor(opts: EditorOptions): EditorHandle {
       /* ONE shared rule for face selection — see canvas/face.ts for why role is not
        * the right key and why a free-form size cannot work. */
       fontId: fontIdFor(w),
+      alertLevel: state.values[w.id]?.level,
       /* An icon widget draws a picture from its value (the OWM code) instead of text. */
       kind: isIconWidget(w) ? 'i' as const : 't' as const,
     }));
 
-    const values = state.page.widgets.map((w) => state.values[w.id]);
+    const values = state.page.widgets.map((w) => state.values[w.id]?.text);
     const bmp = renderPage(layer, fields, values);
     last = bmp;
 

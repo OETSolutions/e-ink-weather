@@ -120,6 +120,31 @@ static void test_text_line_parser_mixes_words_and_numbers(void)
     TEST_ASSERT_EQUAL_INT(DATASRC_ERR_UNAVAILABLE, few[3].status);
 }
 
+/* Empty states occupy a slot. Dropping one assigns every later sensor to the
+ * preceding widget, including text states next to temperature readings. */
+static void test_empty_ha_slots_preserve_entity_order(void)
+{
+    TEST_ASSERT_TRUE(ha_template_line_matches("|65||off|", 5));
+    TEST_ASSERT_FALSE(ha_template_line_matches("open|closed|27", 2));
+    TEST_ASSERT_FALSE(ha_template_line_matches("65", 2));
+    TEST_ASSERT_FALSE(ha_template_line_matches(NULL, 1));
+    datasrc_value_t out[5];
+    TEST_ASSERT_EQUAL_INT(5, ha_parse_template_line_text("|65||off|", out, 5));
+    TEST_ASSERT_EQUAL_INT(DATASRC_ERR_UNAVAILABLE, out[0].status);
+    TEST_ASSERT_EQUAL_INT(DATASRC_OK, out[1].status);
+    TEST_ASSERT_FLOAT_WITHIN(1e-6, 65, out[1].value);
+    TEST_ASSERT_EQUAL_INT(DATASRC_ERR_UNAVAILABLE, out[2].status);
+    TEST_ASSERT_EQUAL_STRING("off", out[3].text);
+    TEST_ASSERT_EQUAL_INT(DATASRC_ERR_UNAVAILABLE, out[4].status);
+
+    double values[3];
+    datasrc_status_t status[3];
+    TEST_ASSERT_EQUAL_INT(3, ha_parse_template_line("65||27", values, status, 3));
+    TEST_ASSERT_EQUAL_INT(DATASRC_ERR_UNAVAILABLE, status[1]);
+    TEST_ASSERT_EQUAL_INT(DATASRC_OK, status[2]);
+    TEST_ASSERT_FLOAT_WITHIN(1e-6, 27, values[2]);
+}
+
 static void test_template_line_parses_in_order(void)
 {
     double v[3]; datasrc_status_t s[3];
@@ -397,6 +422,7 @@ int main(void)
     RUN_TEST(test_text_classifier_keeps_numbers_numeric);
     RUN_TEST(test_unavailable_is_not_a_text_reading);
     RUN_TEST(test_text_line_parser_mixes_words_and_numbers);
+    RUN_TEST(test_empty_ha_slots_preserve_entity_order);
     RUN_TEST(test_template_line_parses_in_order);
     RUN_TEST(test_short_line_marks_remainder_unavailable);
     RUN_TEST(test_realistic_body_parses);

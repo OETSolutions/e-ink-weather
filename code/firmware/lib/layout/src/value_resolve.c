@@ -193,7 +193,7 @@ alert_level_t value_widget_alert_level(const layout_widget_t *w, const datasrc_v
  *
  * `out_number`, when non-NULL, is set to 1 ONLY on the branch that draws the formatted number
  * itself — i.e. exactly when buf is prefix + "%.*f" + suffix. Every other branch that returns 1
- * (an alert word, an icon code, a text reading) sets it to 0, because the editor re-formats a
+ * (an icon code or a text reading) sets it to 0, because the editor re-formats a
  * reading locally and would otherwise draw a number where the panel has a word. */
 static int format_widget_impl(const layout_widget_t *w, const value_sources_t *src,
                               char (*ids)[48], int n_ids, long now_unix,
@@ -206,15 +206,6 @@ static int format_widget_impl(const layout_widget_t *w, const value_sources_t *s
 
     datasrc_value_t v = resolve_value(w, src, ids, n_ids, now_unix);
     if (out_value) *out_value = v;
-
-    /* A FIRING ALERT REPLACES THE READING, and this is checked BEFORE the status guard: an alert
-     * is by definition a statement about a value, so it can only fire when there is one, and
-     * putting it after the fallback branch would make it unreachable. The alert word is what the
-     * user needs to see — the number is still on the glass in the widget that raised it. */
-    if (value_widget_alert_level(w, &v) != ALERT_NONE) {
-        snprintf(buf, cap, "%s", alerts_level_name(value_widget_alert_level(w, &v)));
-        return 1;
-    }
 
     if (v.status != DATASRC_OK) {
         /* The widget's OWN fallback, which is why it is carried in the config: the alert bar

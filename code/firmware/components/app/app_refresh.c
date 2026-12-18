@@ -492,10 +492,9 @@ static void build_fields(page_render_t *p, const value_sources_t *src,
         p->has_value[nf] = value_format_widget_rendered(w, src, ids, n_ids, now, &v,
                                                         &p->rendered_number[nf],
                                                         p->values[nf], sizeof(p->values[nf]));
-        /* THE RAW READING, but only when the drawn text really is that number's plain rendering:
-         * the endpoint reports it so the editor can re-format after a format edit, and re-format
-         * would be wrong for an alert word, a text state or an icon code (see
-         * value_format_widget_rendered). */
+        /* Evaluate the unrounded reading. Keep the marker in the field so the previous
+         * frame also retains its own severity for differential refreshes. */
+        f->alert_level = value_widget_alert_level(w, &v);
         p->readings[nf] = v.value;
         p->value_ptrs[nf] = p->values[nf];
         /* The widget's own id travels with the value, for GET /api/values (FR-27): the editor
@@ -1222,6 +1221,7 @@ static int fetch_ha(const fetch_creds_t *c, char (*ids)[48], int n_ids,
      * unvalidated id would be interpolated into a Jinja template — a quote in an entity id would
      * be template injection, not merely a bad request. */
     char tmpl[600];
+    int sent = 0;
     int len = 0;
     for (int i = 0; i < n_ids; i++) {
         const int next = ha_template_add_entity(tmpl, (int)sizeof(tmpl), len, ids[i]);
@@ -1230,6 +1230,7 @@ static int fetch_ha(const fetch_creds_t *c, char (*ids)[48], int n_ids,
             break;
         }
         len = next;
+        sent++;
     }
     if (len == 0) return -1;
 
@@ -1246,7 +1247,11 @@ static int fetch_ha(const fetch_creds_t *c, char (*ids)[48], int n_ids,
     for (int attempt = 1; attempt <= HA_FETCH_ATTEMPTS; attempt++) {
         int status = 0;
         const esp_err_t e = net_http_post_json_status(url, c->ha_token, body, out, outlen, &status);
-        if (e == ESP_OK) return 0;
+        if (e == ESP_OK) {
+            if (ha_template_line_matches(out, sent)) return 0;
+            ESP_LOGW(TAG, "HA response does not match the %d requested entity slots", sent);
+            return -1;
+        }
 
         /* A CLIPPED BODY IS NOT PASSED HERE, deliberately. net_http's overflow flag is sticky (a
          * clipped body cannot be un-clipped) and is not cleared between attempts, so ESP_ERR_NO_MEM

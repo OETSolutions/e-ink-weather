@@ -19,7 +19,7 @@ import {
 } from '../model/config';
 import { describeRule } from '../alerts/rules';
 import { describeBinding } from '../data/binding';
-import { formatPlaceholder } from '../data/format';
+import { displayDecimals, formatPlaceholder } from '../data/format';
 import { FACES_AVAILABLE, sizeFor, sizeForPx } from '../canvas/face';
 import { PANEL_WIDTH, PANEL_HEIGHT } from '../model/canvas-consts';
 
@@ -537,14 +537,19 @@ export function createPropertyPanel(opts: PropertyPanelOptions): PropertyPanelHa
      * CURRENT FORMAT, not the `fmt` captured above — commit() builds a NEW format object, so the
      * captured one still holds the old suffix and the hint would sit one edit behind. */
     const fmtHint = el('p', { className: 'hint' }, `Shown as: ${formatPlaceholder(fmt)}`);
-    const refreshFmtHint = (): void => {
-      fmtHint.textContent = `Shown as: ${formatPlaceholder(current?.format ?? {})}`;
+    const editFormat = (patch: NonNullable<Widget['format']>): void => {
+      commit({ format: { ...w.format, ...patch } });
+      fmtHint.textContent = `Shown as: ${formatPlaceholder(w.format)}`;
     };
+    const decimals = numberInput(displayDecimals(fmt.decimals),
+      n => editFormat({ decimals: displayDecimals(n) }), 1, () => displayDecimals(w.format?.decimals));
+    decimals.min = '0';
+    decimals.max = '6';
     fset.append(
-      field('Decimals', numberInput(fmt.decimals ?? 1, (n) => { commit({ format: { ...fmt, decimals: n } }); refreshFmtHint(); }, 1)),
-      field('Prefix', textInput(fmt.prefix ?? '', (s) => { commit({ format: { ...fmt, prefix: s } }); refreshFmtHint(); }, MAX_AFFIX)),
-      field('Suffix', textInput(fmt.suffix ?? '', (s) => { commit({ format: { ...fmt, suffix: s } }); refreshFmtHint(); }, MAX_AFFIX)),
-      field('When unavailable', textInput(fmt.fallback ?? '--', (s) => { commit({ format: { ...fmt, fallback: s } }); refreshFmtHint(); }, MAX_FALLBACK)),
+      field('Decimals', decimals),
+      field('Prefix', textInput(fmt.prefix ?? '', prefix => editFormat({ prefix }), MAX_AFFIX)),
+      field('Suffix', textInput(fmt.suffix ?? '', suffix => editFormat({ suffix }), MAX_AFFIX)),
+      field('When unavailable', textInput(fmt.fallback ?? '--', fallback => editFormat({ fallback }), MAX_FALLBACK)),
       fmtHint,
     );
     host.append(fset);
@@ -588,6 +593,8 @@ export function createPropertyPanel(opts: PropertyPanelOptions): PropertyPanelHa
     const alertsOf = (): AlertRule[] => current?.alerts ?? [];
     const nAlert = alertsOf().length;
     const aset = el('fieldset', {}, el('legend', {}, 'Alerts'));
+    aset.append(el('p', { className: 'hint' },
+      'One dash means advisory, two mean warning, and three mean severe. Leave space above or below the reading for the dashes.'));
     for (let i = 0; i < nAlert; i++) {
       /* The description line is updated IN PLACE, for the same focus reason. */
       const desc = el('p', { className: 'hint' }, describeRule(alertsOf()[i]!));

@@ -116,7 +116,7 @@ void api_record_page(int page);
  * the box would keep showing the string the device formatted with the OLD prefix/decimals until a
  * save and a repaint. `rendered_number[i]` must be 1 ONLY when texts[i] is the plain rendering of
  * values[i]: the caller knows which branch value_format_widget() took, so it is the only party that
- * can tell a number from an alert word, a text reading, an icon code or a fallback — and re-format
+ * can tell a number from a text reading, an icon code or a fallback — and re-format
  * in those cases would draw a number where the panel has a word. BOTH MAY BE NULL: a caller that has
  * only strings records them and the endpoint reports rendered_number=0.
  *

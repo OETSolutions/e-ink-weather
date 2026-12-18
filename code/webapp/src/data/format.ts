@@ -6,8 +6,8 @@
  * stray "NaN" is not a cosmetic bug, it is what the user reads off the wall.
  */
 
-import type { AlertLevel, AlertRule, Format } from '../model/config';
-import { evaluateAlerts } from '../alerts/rules';
+import { MAX_ALERT_RULES_PER_WIDGET, type AlertLevel, type AlertRule, type Format } from '../model/config';
+import { evaluateAlerts, SEVERITY, worstLevel } from '../alerts/rules';
 
 export interface Reading {
   value: number;
@@ -16,7 +16,7 @@ export interface Reading {
 }
 
 /**
- * A reading the DEVICE resolved, as the editor needs it (see previewTextWithLive).
+ * A reading the DEVICE resolved, as the editor needs it (see previewValue).
  *
  * `text` is exactly what the panel draws. `value` is present ONLY when the device reported that
  * `text` is that number's plain rendering, in which case the app may re-format it locally so a
@@ -115,6 +115,12 @@ export function fixedToEven(value: number, decimals: number): string {
   return neg ? `-${body}` : body;
 }
 
+/** Match parse_format() in widgets.c, including hand-edited layouts. */
+export function displayDecimals(decimals?: number): number {
+  const n = typeof decimals === 'number' ? Math.trunc(decimals) : 1;
+  return n >= 0 && n <= 6 ? n : 1;
+}
+
 /**
  * Format a reading for display.
  *
@@ -129,8 +135,6 @@ export function formatValue(v: Reading, f?: Format): string {
   if (!v || v.status !== 'ok') return fallback;
   if (!Number.isFinite(v.value)) return fallback;
 
-  /* decimals defaults to 1: the panel's hero numbers are temperatures, and a whole-degree
-   * reading would lose the tenth that makes a display feel live. */
   const decimals = f?.decimals ?? 1;
   if (!Number.isFinite(decimals) || decimals < 0 || decimals > 6) return fallback;
 
@@ -146,88 +150,36 @@ export function formatPlaceholder(f?: Format): string {
   return `${f?.prefix ?? ''}${f?.fallback ?? DEFAULT_FALLBACK}${f?.suffix ?? ''}`;
 }
 
-/**
- * The text for one widget, given the value the alert rules are probed with (FR-14, FR-27).
- *
- * LIVES HERE RATHER THAN IN main.ts because it must be TESTABLE: it decides the exact string
- * the panel will show, and it was previously an unexported helper inside the editor, which is
- * how a preview/panel mismatch survived — the app rendered "ADVISORY" while the firmware's
- * alerts_level_name() put "advisory" on the glass. NFR-4 requires the preview to match the panel
- * bit-for-bit, so the two must be comparable in a test, not merely similar by construction.
- *
- * `probe` of NaN means "no alert" (an unavailable reading produces NaN, and the rules return
- * 'none' for it), so the editor's toggle exercises the real guard rather than a special case.
- *
- * The ORDER mirrors the firmware's value_format_widget(): a firing alert REPLACES the reading,
- * checked before the no-reading fallback — and it is the bare level name, with no prefix or
- * suffix, because that is what the firmware draws (`snprintf(buf, cap, "%s", name)`).
- */
-export function previewText(
-  w: { role?: string; format?: Format; alerts?: AlertRule[] },
-  probe: number,
-  evaluate: (rules: AlertRule[] | undefined, value: number) => AlertLevel = evaluateAlerts,
-): string {
-  if (w.role !== 'dynamic') return '';
-  const level = evaluate(w.alerts, probe);
-  return level !== 'none' ? level : formatPlaceholder(w.format);
+export interface PreviewValue {
+  text: string;
+  level: AlertLevel;
 }
 
-/**
- * The text for one widget, preferring the value the DEVICE actually resolved (FR-27).
- *
- * FR-27 asks for a preview "rendered with real fetched data", and the device is the only party
- * that has it — it holds the OWM key and the HA token and runs each widget through the same C
- * formatter that draws the string on the glass. So when the device has reported a value for this
- * widget, that string is used: there is nothing for the app to recompute, and no way for the two to
- * disagree. This is also the only option in the embedded case, where the browser has neither
- * credentials nor, on the setup network, any internet.
- *
- * EXCEPT WHEN THE USER IS EDITING THE FORMAT — see the re-format branch below.
- *
- * The ORDER matches the firmware's value_format_widget(), and the alert probe is checked FIRST
- * because it is the user explicitly asking "what would a firing rule look like": if `live` won
- * over a firing level, ticking the editor's toggle on a device that has data would appear to do
- * nothing. `live[NaN]` cannot occur — the probe is a number, and a firing result is not looked up
- * in `live` at all.
- */
-export function previewTextWithLive(
+/** Use the unrounded reading for thresholds and the edited format for the text.
+ * The preview toggle simulates the strongest configured marker, including on
+ * cold-only rules. Simulating an alert never invents a temperature. */
+export function previewValue(
   w: { id?: string; role?: string; format?: Format; alerts?: AlertRule[] },
-  probe: number,
   live: Record<string, LiveValue | string> = {},
-  evaluate: (rules: AlertRule[] | undefined, value: number) => AlertLevel = evaluateAlerts,
-): string {
-  if (w.role !== 'dynamic') return '';
-  const level = evaluate(w.alerts, probe);
-  if (level !== 'none') return level;
-  /* A widget with no id cannot be matched to a device value, and an uncached id means the device
-   * has not drawn it — both show the placeholder, which is what the panel shows before its first
-   * successful fetch, so the two agree either way. */
-  const id = w.id;
-  /* hasOwnProperty rather than a truthiness test: an EMPTY string from the device is a real value
-   * (the alert bar ships with "" so quiet weather leaves it blank), not a missing one, and a `!live[id]`
-   * check would replace it with the fallback — a preview that lies about a deliberately blank bar. */
-  const entry = id && Object.prototype.hasOwnProperty.call(live, id) ? live[id] : undefined;
-  if (entry === undefined) return formatPlaceholder(w.format);
-  /* A bare string is a caller that has only the drawn text (older device, or a test): echo it. */
-  if (typeof entry === 'string') return entry;
-
-  /* RE-FORMAT LOCALLY WHEN THE DEVICE SAYS `text` IS THIS NUMBER'S PLAIN RENDERING.
-   *
-   * This is what makes a format edit show up immediately: `text` was formatted with the STORED
-   * decimals/prefix/suffix, so without this the box would keep showing the old formatting until the
-   * config was saved and the panel had redrawn — reported as "the layout editor doesn't show the
-   * updated values unless you first save and refresh". The device reports the raw reading AND flags
-   * whether re-format is the right thing to do, because only it knows whether the drawn text is the
-   * number (an alert word, a text reading, an icon code and a fallback are all things it draws
-   * instead, and re-format in those cases would put a temperature over a word the panel shows).
-   *
-   * The digits come from fixedToEven(), which reproduces printf's half-to-even rounding — so the
-   * locally formatted string is character-for-character what the device would draw. */
-  if (entry.value !== undefined) {
-    const decimals = w.format?.decimals ?? 1;
-    const body = fixedToEven(entry.value, decimals);
-    return `${w.format?.prefix ?? ''}${body}${w.format?.suffix ?? ''}`;
+  simulate = false,
+): PreviewValue {
+  if (w.role !== 'dynamic') return { text: '', level: 'none' };
+  const entry = w.id && Object.prototype.hasOwnProperty.call(live, w.id) ? live[w.id] : undefined;
+  const value = typeof entry === 'object' ? entry.value : undefined;
+  // Imported layouts can exceed the editor's cap. Mirror parse_rules() by
+  // counting only usable rules toward the firmware's fixed array.
+  const rules = Array.isArray(w.alerts)
+    ? w.alerts.filter(r => Number.isFinite(r?.threshold) && SEVERITY[r.level] > 0)
+      .slice(0, MAX_ALERT_RULES_PER_WIDGET)
+    : [];
+  const level = simulate
+    ? worstLevel(rules.map(rule => rule.level))
+    : evaluateAlerts(rules, value ?? NaN);
+  if (value !== undefined) {
+    const format = { ...w.format, decimals: displayDecimals(w.format?.decimals) };
+    return { text: formatValue({ status: 'ok', value }, format), level };
   }
-  return entry.text;
+  // Empty text is a valid reading, e.g. a quiet official weather alert bar.
+  const text = typeof entry === 'string' ? entry : entry?.text ?? formatPlaceholder(w.format);
+  return { text, level };
 }
-

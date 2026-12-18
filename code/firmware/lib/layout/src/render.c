@@ -1,4 +1,5 @@
 #include "render.h"
+#include "alerts.h"
 #include "fonts.h"
 #include "weather_icons.h"
 #include <string.h>
@@ -106,6 +107,34 @@ static void draw_icon(canvas_t *c, const value_field_t *f, const char *code)
     }
 }
 
+/* One, two or three dashes for advisory, warning or severe. Use the free
+ * space below the glyphs, or above if the box clips the descenders. Never
+ * shrink, shift or overprint the reading to fit a marker. Mirrors render.ts. */
+static void draw_alert(canvas_t *c, const value_field_t *f, int top, int bottom)
+{
+    const int count = f->alert_level;
+    if (count < ALERT_ADVISORY || count > ALERT_SEVERE) return;
+    const int units = 4 * count - 1;
+    int size = f->h / 16;
+    if (size < 1) size = 1;
+    if (size > 6) size = 6;
+    if (size > f->w / units) size = f->w / units;
+    const int below = f->y + f->h - bottom;
+    const int above = top - f->y;
+    const int under = below > size || below >= above;
+    const int room = under ? below : above;
+    if (size >= room) size = room - 1;
+    if (size <= 0) return;
+
+    const int gap = room >= 2 * size ? size : room - size;
+    const int y = under ? bottom + gap : top - gap - size;
+    const int x = f->x + offset_h(f->align_h, f->w, units * size);
+    for (int i = 0; i < count; ++i)
+        for (int dy = 0; dy < size; ++dy)
+            for (int dx = 0; dx < 3 * size; ++dx)
+                canvas_set_px(c, x + i * 4 * size + dx, y + dy, 1);
+}
+
 static void draw_field(canvas_t *c, const value_field_t *f, const char *s)
 {
     if (!s || !*s) return;          /* nothing to show: leave the static layer intact */
@@ -144,6 +173,7 @@ static void draw_field(canvas_t *c, const value_field_t *f, const char *s)
      * find a multi-byte glyph: the char API is one byte, so it would read the NEXT byte in
      * memory looking for a continuation and fail. The degree sign (U+00B0) is two bytes, and
      * "68.4°F" would have drawn as "68.4" with the unit silently missing. */
+    int top = f->y + f->h, bottom = f->y;
     const char *p = s;
     while (*p) {
         const unsigned cp = font_utf8_next(&p);
@@ -152,9 +182,13 @@ static void draw_field(canvas_t *c, const value_field_t *f, const char *s)
         int w = 0, h = 0, bx = 0, by = 0;
         if (font_glyph_cp(font, cp, &bits, &w, &h) != 0) break;
         if (font_bearing_cp(font, cp, &bx, &by) != 0) break;
-        blit_glyph_clipped(c, pen_x + bx * k, baseline + by * k, bits, w, h, k, f);
+        const int gy = baseline + by * k;
+        if (h && gy < top) top = gy;
+        if (h && gy + h * k > bottom) bottom = gy + h * k;
+        blit_glyph_clipped(c, pen_x + bx * k, gy, bits, w, h, k, f);
         pen_x += font_advance_cp(font, cp) * k;
     }
+    draw_alert(c, f, top, bottom);
 }
 
 int render_compose_stream(canvas_t *c, render_read_fn read, void *ctx,

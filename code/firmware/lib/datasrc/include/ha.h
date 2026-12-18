@@ -37,6 +37,10 @@
 
 int ha_fetch_should_retry(int http_status, int attempt, int max_attempts, int resp_clipped);
 
+/* Verify the response has exactly one slot per requested entity. A literal
+ * separator in a text state makes the entire positional mapping ambiguous. */
+int ha_template_line_matches(const char *line, int expected);
+
 /* Parse one '|'-separated line, e.g. "68.4|41.2|unavailable", into values in order.
  * Returns how many tokens were parsed (may be < n_out on short input); every slot not
  * filled by the response is set to DATASRC_ERR_UNAVAILABLE, NEVER to zero — a missing

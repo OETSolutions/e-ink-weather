@@ -23,7 +23,7 @@ import { hasPosition } from './ui/location';
 import { attachEditor, type EditorHandle, type EditorState } from './canvas/editor';
 import { createPropertyPanel, type PropertyPanelHandle } from './ui/property-panel';
 import { searchEntities } from './data/ha';
-import { previewTextWithLive, type LiveValue } from './data/format';
+import { previewValue, type LiveValue } from './data/format';
 import { defaultLayout, artworkForPage } from './presets/default-layout';
 import { buildStaticLayer } from './canvas/render';
 import { PANEL_WIDTH, PANEL_HEIGHT } from './model/canvas-consts';
@@ -87,19 +87,10 @@ function starterPage(index: number): Page {
   return d.pages[index] ?? d.pages[0]!;
 }
 
-/**
- * The preview text for each widget.
- *
- * Delegates to previewTextWithLive() in data/format.ts so the exact string the panel will show is
- * testable — see that function for why the alert case and the live-value precedence matter
- * (NFR-4: the preview must match the panel bit-for-bit, and it did not). `live` holds the values
- * the DEVICE last resolved, keyed by widget id (FR-27).
- */
-function previewValues(page: Page, probe: number, live: Record<string, LiveValue> = {}): Record<string, string> {
-  const out: Record<string, string> = {};
+function previewValues(page: Page, simulate: boolean, live: Record<string, LiveValue>): EditorState['values'] {
+  const out: EditorState['values'] = {};
   for (const w of page.widgets) {
-    if (w.role !== 'dynamic') continue;
-    out[w.id] = previewTextWithLive(w, probe, live);
+    if (w.role === 'dynamic') out[w.id] = previewValue(w, live, simulate);
   }
   return out;
 }
@@ -341,12 +332,12 @@ async function mount(root: HTMLElement): Promise<void> {
   ensurePageRules(page, pageIndex);
   ensurePageLabels(page, pageIndex);
 
-  let alertProbe = NaN; /* no alert previewed until the toggle is ticked */
+  let simulateAlerts = false;
   /* The device's last resolved values, keyed by widget id (FR-27). Empty until asked for, and
    * the preview falls back to placeholders until then — which is what the panel shows before its
    * own first fetch, so the two agree either way. */
   let liveValues: Record<string, LiveValue> = {};
-  const editorState: EditorState = { page, values: previewValues(page, alertProbe, liveValues) };
+  const editorState: EditorState = { page, values: previewValues(page, simulateAlerts, liveValues) };
 
   /* ---- DOM, built first ---- */
   const status = el('p', { className: 'status' });
@@ -442,7 +433,7 @@ async function mount(root: HTMLElement): Promise<void> {
       font: { size: fontSizeForBox(spot.h), align: 'left', valign: 'top' },
     };
     page.widgets.push(nw);
-    editorState.values = previewValues(page, alertProbe, liveValues);
+    editorState.values = previewValues(page, simulateAlerts, liveValues);
     editorState.selection = { kind: 'widget', id: nw.id };
     panel.show(editorState.selection, page);
     describe(editorState.selection);
@@ -597,7 +588,7 @@ async function mount(root: HTMLElement): Promise<void> {
     liveValues = {};
     editorState.page = page;
     editorState.selection = undefined;
-    editorState.values = previewValues(page, alertProbe, liveValues);
+    editorState.values = previewValues(page, simulateAlerts, liveValues);
     editor.setLayer(rebuildEditedLayer());
     panel.show(undefined, page);
     editor.redraw();
@@ -786,7 +777,7 @@ async function mount(root: HTMLElement): Promise<void> {
     liveValues = {};
     editorState.page = page;
     editorState.selection = undefined;
-    editorState.values = previewValues(page, alertProbe, liveValues);
+    editorState.values = previewValues(page, simulateAlerts, liveValues);
     editor.setLayer(rebuildEditedLayer());
     panel.show(undefined, page);
     editor.redraw();
@@ -862,7 +853,7 @@ async function mount(root: HTMLElement): Promise<void> {
         ensurePageLabels(page, 0);
         editorState.page = page;
         editorState.selection = undefined;
-        editorState.values = previewValues(page, alertProbe, liveValues);
+        editorState.values = previewValues(page, simulateAlerts, liveValues);
         picker.setPosition({ lat: doc.location.latitude, lon: doc.location.longitude });
         zipInput.value = doc.location.zipCode ?? '';
         editor.setLayer(rebuildEditedLayer());
@@ -1245,7 +1236,7 @@ async function mount(root: HTMLElement): Promise<void> {
     onChange: () => {
       /* A format or alert change alters the preview text, so refresh it — otherwise the panel
        * would edit a widget while the canvas kept painting the old value. */
-      editorState.values = previewValues(page, alertProbe, liveValues);
+      editorState.values = previewValues(page, simulateAlerts, liveValues);
       editor.redraw();
     },
     onRuleChange: () => {
@@ -1277,7 +1268,7 @@ async function mount(root: HTMLElement): Promise<void> {
          * JS heap, so deleting a picture box without closing its bitmap would keep that memory for
          * the life of the tab — and a user trying several large photos would accumulate them. */
         clearImage(s.id);
-        editorState.values = previewValues(page, alertProbe, liveValues);
+        editorState.values = previewValues(page, simulateAlerts, liveValues);
       }
       editorState.selection = undefined;
       panel.show(undefined, page);
@@ -1333,10 +1324,8 @@ async function mount(root: HTMLElement): Promise<void> {
   });
 
   alertBox.addEventListener('change', () => {
-    /* 999 fires a normal-range rule; NaN previews nothing, exercising the real "unavailable
-     * never alarms" guard. */
-    alertProbe = alertBox.checked ? 999 : NaN;
-    editorState.values = previewValues(page, alertProbe, liveValues);
+    simulateAlerts = alertBox.checked;
+    editorState.values = previewValues(page, simulateAlerts, liveValues);
     panel.show(editorState.selection, page);
     editor.redraw();
   });
@@ -1389,7 +1378,7 @@ async function mount(root: HTMLElement): Promise<void> {
         if (info.page !== editedPageIndex()) return;
         if (Object.keys(info.values).length === 0) return;   /* nothing resolved yet; try again */
         liveValues = info.values;
-        editorState.values = previewValues(editorState.page, alertProbe, liveValues);
+        editorState.values = previewValues(editorState.page, simulateAlerts, liveValues);
         editor.redraw();
         /* Every widget resolved: slow down to the heartbeat ONCE. If one is still missing — a
          * widget the user just added, which the device has not seen yet — stay fast. */

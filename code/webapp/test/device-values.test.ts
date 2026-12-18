@@ -1,6 +1,7 @@
 import { describe, it, expect, vi, afterEach } from 'vitest';
 import { getValuesInfo } from '../src/transfer/device';
-import { previewTextWithLive } from '../src/data/format';
+import { defaultLayout } from '../src/presets/default-layout';
+import { previewValue } from '../src/data/format';
 
 /**
  * The device -> editor handoff for a live reading (FR-27).
@@ -35,6 +36,23 @@ describe('getValuesInfo carries the raw reading the device resolved', () => {
     expect(info?.values['owm_temp']).toEqual({ text: '60.6°F', value: 60.57 });
   });
 
+  it('retains live temperatures and independent levels on the same page', async () => {
+    vi.stubGlobal('fetch', vi.fn(async () => json({
+      page: 0, drawn_page: 0, page_count: 1, resolved_at: 5,
+      values: [
+        { id: 'owm_temp', text: '19°F', has_value: 1, rendered_number: 1, value: 19.2 },
+        { id: 'ha_hallway', text: '65°F', has_value: 1, rendered_number: 1, value: 65.48 },
+        { id: 'ha_outdoor', text: '27°F', has_value: 1, rendered_number: 1, value: 27.4 },
+      ],
+    })));
+    const info = await getValuesInfo({ baseUrl: 'http://dev' }, 0);
+    const widgets = defaultLayout().pages[0]!.widgets;
+    const preview = (id: string) => previewValue(widgets.find(w => w.id === id)!, info!.values);
+    expect(preview('owm_temp')).toEqual({ text: '19.2°F', level: 'severe' });
+    expect(preview('ha_hallway')).toEqual({ text: '65.5°F', level: 'none' });
+    expect(preview('ha_outdoor')).toEqual({ text: '27.4°F', level: 'advisory' });
+  });
+
   it('DROPS the value for a text reading, so the editor cannot invent a number', async () => {
     vi.stubGlobal('fetch', vi.fn(async () => json({
       page: 0, drawn_page: 0, page_count: 1, resolved_at: 5,
@@ -50,7 +68,7 @@ describe('getValuesInfo carries the raw reading the device resolved', () => {
     expect(info?.values['alerts']).toEqual({ text: 'severe' });
     /* ...and the editor echoes them rather than formatting a 0 into "0.0°F". */
     const w = { id: 'owm_cond', role: 'dynamic', format: { decimals: 1, suffix: '°F' } };
-    expect(previewTextWithLive(w, NaN, info!.values)).toBe('clear sky');
+    expect(previewValue(w, info!.values).text).toBe('clear sky');
   });
 
   it('keeps a ZERO reading, which is a real temperature', async () => {
@@ -73,7 +91,7 @@ describe('getValuesInfo carries the raw reading the device resolved', () => {
     const info = await getValuesInfo({ baseUrl: 'http://dev' }, 0);
     /* The device drew "60.6°F" with 1 decimal; the user has just switched to 0 and added a prefix. */
     const w = { id: 'owm_temp', role: 'dynamic', format: { decimals: 0, prefix: 'NOW ', suffix: '°F' } };
-    expect(previewTextWithLive(w, NaN, info!.values)).toBe('NOW 61°F');
+    expect(previewValue(w, info!.values).text).toBe('NOW 61°F');
   });
 
   it('returns null when the device is unreachable (distinct from "no values")', async () => {

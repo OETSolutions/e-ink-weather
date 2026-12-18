@@ -90,6 +90,44 @@ describe('font atlas', () => {
   });
 });
 
+describe('threshold markers', () => {
+  const layer = createBitmap().data;
+  const now = { x: 8, y: 24, w: 360, h: 120, alignH: 'L', alignV: 'T', fontId: faceIdForPx(96) };
+  const coop = { ...now, x: 199, y: 414, w: 705, h: 259, fontId: faceIdForPx(256) };
+
+  it('centres an oversized reading like C when the overflow is odd', () => {
+    const text = '20°F';
+    const metrics = fontMeasure(coop.fontId, text)!;
+    // A 1px overflow gives an origin offset of zero in C on both axes.
+    const box = { ...coop, x: 0, y: 0, w: metrics.w - 1, h: metrics.h - 1 };
+    const centred = { ...box, alignH: 'C', alignV: 'M' };
+    const left = renderPage(layer, [box], [text]);
+    expect(renderPage(layer, [centred], [text]).data).toEqual(left.data);
+  });
+
+  for (const field of [now, coop]) {
+    it.each(['advisory', 'warning', 'severe'] as const)('keeps the ' + field.h + 'px reading intact for %s', level => {
+      const plain = renderPage(layer, [field], ['20°F']);
+      const marked = renderPage(layer, [{ ...field, alertLevel: level }], ['20°F']);
+      const count = { advisory: 1, warning: 2, severe: 3 }[level];
+      let added = 0;
+      for (let y = 0; y < plain.height; ++y) {
+        for (let x = 0; x < plain.width; ++x) {
+          if (getPx(plain, x, y) === getPx(marked, x, y)) continue;
+          expect(getPx(marked, x, y)).toBe(true);
+          expect(y).toBeGreaterThanOrEqual(field.y + field.h - 21);
+          expect(y).toBeLessThan(field.y + field.h);
+          expect(x).toBeGreaterThanOrEqual(field.x);
+          expect(x - field.x).toBeLessThan(count * 24);
+          expect((x - field.x) % 24).toBeLessThan(18);
+          added++;
+        }
+      }
+      expect(added).toBe(count * 18 * 6);
+    });
+  }
+});
+
 /* THE TEST THIS WHOLE MODULE EXISTS FOR.
  *
  * The device produced golden-default.bin with its own renderer, in C, from the layout in

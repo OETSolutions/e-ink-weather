@@ -55,7 +55,7 @@ datasrc_status_t ha_classify_state(const char *state, double *out_value)
     return DATASRC_OK;
 }
 
-datasrc_status_t ha_classify_state_text(const char *state, datasrc_value_t *out)
+static datasrc_status_t classify_span(const char *state, size_t n, datasrc_value_t *out)
 {
     datasrc_value_t v;
     memset(&v, 0, sizeof(v));
@@ -66,8 +66,10 @@ datasrc_status_t ha_classify_state_text(const char *state, datasrc_value_t *out)
 
     /* Skip leading/trailing whitespace: an HTTP body carries a trailing newline, and
      * without this the final entity of every response would read as UNAVAILABLE. */
-    while (*state == ' ' || *state == '\t' || *state == '\r' || *state == '\n') state++;
-    size_t n = strlen(state);
+    while (n && (*state == ' ' || *state == '\t' || *state == '\r' || *state == '\n')) {
+        state++;
+        n--;
+    }
     while (n > 0 && (state[n - 1] == ' ' || state[n - 1] == '\t' ||
                      state[n - 1] == '\r' || state[n - 1] == '\n')) n--;
     if (n == 0) return DATASRC_ERR_UNAVAILABLE;
@@ -113,30 +115,32 @@ datasrc_status_t ha_classify_state_text(const char *state, datasrc_value_t *out)
     return DATASRC_OK;
 }
 
+datasrc_status_t ha_classify_state_text(const char *state, datasrc_value_t *out)
+{
+    return classify_span(state, state ? strlen(state) : 0, out);
+}
+
+/* Delimiters separate entity slots, including empty slots. strtok_r would
+ * collapse "65||off" and put the door state into the temperature widget. */
+static const char *next_state(const char *p, datasrc_value_t *out)
+{
+    const char *bar = p ? strchr(p, '|') : NULL;
+    classify_span(p, bar ? (size_t)(bar - p) : (p ? strlen(p) : 0), out);
+    return bar ? bar + 1 : NULL;
+}
+
 int ha_parse_template_line(const char *line, double *out,
                            datasrc_status_t *status, int n_out)
 {
     if (!line || !out || !status || n_out <= 0) return 0;
-
-    /* Parse in place over a bounded copy so a response larger than any real layout
-     * cannot run past the buffer. */
-    char buf[512];
-    size_t n = strlen(line);
-    if (n >= sizeof(buf)) n = sizeof(buf) - 1;
-    memcpy(buf, line, n); buf[n] = '\0';
-
     int count = 0;
-    char *save = NULL;
-    for (char *tok = strtok_r(buf, "|", &save); tok && count < n_out;
-         tok = strtok_r(NULL, "|", &save)) {
-        out[count] = 0.0;
-        status[count] = ha_classify_state(tok, &out[count]);
-        count++;
-    }
-    /* Missing fields are UNAVAILABLE, not zeros. */
-    for (int i = count; i < n_out; i++) {
-        status[i] = DATASRC_ERR_UNAVAILABLE;
-        out[i] = 0.0;
+    const char *p = *line ? line : NULL;
+    for (int i = 0; i < n_out; i++) {
+        datasrc_value_t v;
+        if (p) count++;
+        p = next_state(p, &v);
+        out[i] = v.value;
+        status[i] = v.is_numeric ? v.status : DATASRC_ERR_UNAVAILABLE;
     }
     return count;
 }
@@ -144,29 +148,22 @@ int ha_parse_template_line(const char *line, double *out,
 int ha_parse_template_line_text(const char *line, datasrc_value_t *out, int n_out)
 {
     if (!line || !out || n_out <= 0) return 0;
-
-    /* Same bounded copy as the numeric parser — a response larger than any real layout cannot
-     * run past the buffer. */
-    char buf[512];
-    size_t n = strlen(line);
-    if (n >= sizeof(buf)) n = sizeof(buf) - 1;
-    memcpy(buf, line, n); buf[n] = '\0';
-
     int count = 0;
-    char *save = NULL;
-    for (char *tok = strtok_r(buf, "|", &save); tok && count < n_out;
-         tok = strtok_r(NULL, "|", &save)) {
-        ha_classify_state_text(tok, &out[count]);
-        count++;
-    }
-    /* Missing fields are UNAVAILABLE, not zeros — the same rule as the numeric parser, and the
-     * reason a shorter response cannot make a later widget show a stale or invented value. */
-    for (int i = count; i < n_out; i++) {
-        memset(&out[i], 0, sizeof(out[i]));
-        out[i].status = DATASRC_ERR_UNAVAILABLE;
-        out[i].is_numeric = 1;
+    const char *p = *line ? line : NULL;
+    for (int i = 0; i < n_out; i++) {
+        if (p) count++;
+        p = next_state(p, &out[i]);
     }
     return count;
+}
+
+int ha_template_line_matches(const char *line, int expected)
+{
+    if (!line || expected < 1) return 0;
+    for (const char *p = line; *p; p++) {
+        if (*p == '|' && --expected < 1) return 0;
+    }
+    return expected == 1;
 }
 
 int ha_template_add_entity(char *buf, int buflen, int len, const char *entity_id)

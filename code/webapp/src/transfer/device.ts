@@ -133,7 +133,7 @@ export interface DeviceValue {
    * doesn't show the updated values unless you first save and refresh".
    *
    * `rendered_number` GATES THE RE-FORMAT, and it is reported rather than inferred because it cannot
-   * be inferred: a firing alert replaces the reading with a level word, a text reading carries a
+   * be inferred. Even under alert, a numeric reading stays numeric. A text reading carries a
    * condition or a sensor state, an icon binding carries the OWM code, and a failed fetch shows the
    * widget's fallback — and a fallback of "72.5" is indistinguishable from a reading of 72.5. The
    * device knows which branch it took, so it says so, and everything that is not `rendered_number: 1`

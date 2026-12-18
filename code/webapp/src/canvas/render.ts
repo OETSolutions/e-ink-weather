@@ -17,6 +17,8 @@ import {
   createBitmap,
   setPx,
 } from './bitmap';
+import type { AlertLevel } from '../model/config';
+import { SEVERITY } from '../alerts/rules';
 import { FACES, type Face, type Glyph } from './atlas-data';
 import { faceIdForPx } from './face';
 import type { StaticImage } from './image';
@@ -42,6 +44,7 @@ export interface ValueField {
   fontId: number;
   /** 't' text (default), 'i' weather icon. */
   kind?: 't' | 'i';
+  alertLevel?: AlertLevel;
 }
 
 /**
@@ -124,14 +127,15 @@ export function fontMeasure(fontId: number, s: string): { w: number; h: number }
 
 /** Horizontal offset of the text within its box. Unrecognised align falls back to 'L'. */
 function offsetH(a: string, boxW: number, textW: number): number {
-  if (a === 'C') return Math.floor((boxW - textW) / 2);
+  // C integer division truncates toward zero even when the text overflows.
+  if (a === 'C') return Math.trunc((boxW - textW) / 2);
   if (a === 'R') return boxW - textW;
   return 0;
 }
 
 /** Vertical offset of the line box within its box. Unrecognised falls back to 'T'. */
 function offsetV(a: string, boxH: number, lineH: number): number {
-  if (a === 'M') return Math.floor((boxH - lineH) / 2);
+  if (a === 'M') return Math.trunc((boxH - lineH) / 2);
   if (a === 'B') return boxH - lineH;
   return 0;
 }
@@ -222,6 +226,31 @@ function drawIcon(dst: Bitmap, f: ValueField, code: string | undefined): void {
   }
 }
 
+/** See draw_alert() in render.c. Never move or cover the reading. */
+function drawAlert(dst: Bitmap, f: ValueField, top: number, bottom: number): void {
+  const count = SEVERITY[f.alertLevel ?? 'none'];
+  if (!count) return;
+  const units = 4 * count - 1;
+  let size = Math.min(6, Math.max(1, Math.floor(f.h / 16)), Math.floor(f.w / units));
+  const below = f.y + f.h - bottom;
+  const above = top - f.y;
+  const under = below > size || below >= above;
+  const room = under ? below : above;
+  size = Math.min(size, room - 1);
+  if (size <= 0) return;
+
+  const gap = Math.min(size, room - size);
+  const y = under ? bottom + gap : top - gap - size;
+  const x = f.x + offsetH(f.alignH, f.w, units * size);
+  for (let i = 0; i < count; i++) {
+    for (let dy = 0; dy < size; dy++) {
+      for (let dx = 0; dx < 3 * size; dx++) {
+        setPx(dst, x + i * 4 * size + dx, y + dy, true);
+      }
+    }
+  }
+}
+
 /** Draw one field's value. Mirrors draw_field(). */
 function drawField(dst: Bitmap, f: ValueField, s: string | undefined): void {
   if (!s) return; /* nothing to show: leave the static layer intact */
@@ -252,13 +281,20 @@ function drawField(dst: Bitmap, f: ValueField, s: string | undefined): void {
   let penX = f.x + offsetH(f.alignH, f.w, m.w);
   const penY = f.y + offsetV(f.alignV, f.h, m.h);
   const baseline = penY + face.ascent * k;
+  let top = f.y + f.h, bottom = f.y;
 
   for (const cp of codepoints(s)) {
     const g = glyphFor(face, cp);
     if (!g) break;
-    blitGlyphClipped(dst, penX + g.bx * k, baseline + g.by * k, face, g, k, f);
+    const gy = baseline + g.by * k;
+    if (g.h) {
+      top = Math.min(top, gy);
+      bottom = Math.max(bottom, gy + g.h * k);
+    }
+    blitGlyphClipped(dst, penX + g.bx * k, gy, face, g, k, f);
     penX += g.advance * k;
   }
+  drawAlert(dst, f, top, bottom);
 }
 
 /**

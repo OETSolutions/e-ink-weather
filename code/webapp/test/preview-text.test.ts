@@ -1,82 +1,6 @@
 import { describe, it, expect } from 'vitest';
-import { previewText, previewTextWithLive, formatPlaceholder } from '../src/data/format';
-import type { AlertRule, Format, Widget } from '../src/model/config';
-
-/* The exact string a widget will put on the glass (FR-14, FR-27, NFR-4).
- *
- * WHY THIS FILE EXISTS: previewText() used to be an unexported helper inside main.ts, so nothing
- * could compare the editor's preview against what the firmware actually draws — and it drifted.
- * The app rendered "ADVISORY" (uppercased) while the firmware's alerts_level_name() put
- * "advisory" on the panel. NFR-4 requires the preview to match the panel bit-for-bit, so the
- * strings are pinned here against the C, not against what looks right.
- *
- * The C side (lib/layout/src/value_resolve.c, value_format_widget) does, in this order:
- *   1. if a rule fires  -> snprintf(buf, cap, "%s", alerts_level_name(level))
- *   2. else if no value  -> the widget's own fallback
- * and alerts_level_name() (lib/alerts/src/alerts.c) returns exactly
- * "advisory" | "warning" | "severe" | "none" — lowercase, no prefix or suffix.
- */
-describe('preview text (mirrors the firmware, FR-14/NFR-4)', () => {
-  const rule = (op: AlertRule['op'], threshold: number, level: AlertRule['level']): AlertRule =>
-    ({ op, threshold, level });
-
-  const dyn = (format?: Format, alerts?: AlertRule[]) =>
-    ({ role: 'dynamic', format, alerts });
-
-  /* THE REGRESSION THIS FILE WAS WRITTEN FOR. The firmware draws the bare lowercase level name;
-   * an uppercased version is a preview that lies about the panel. */
-  it('renders the alert level EXACTLY as the firmware does — lowercase, no affixes', () => {
-    const w = dyn({ prefix: 'P', suffix: 'S', fallback: '--' }, [rule('gte', 100, 'severe')]);
-    expect(previewText(w, 101)).toBe('severe');
-    expect(previewText(w, 100)).toBe('severe');
-  });
-
-  it('matches alerts_level_name() for every level', () => {
-    expect(previewText(dyn(undefined, [rule('gte', 1, 'advisory')]), 1)).toBe('advisory');
-    expect(previewText(dyn(undefined, [rule('gte', 1, 'warning')]), 1)).toBe('warning');
-    expect(previewText(dyn(undefined, [rule('gte', 1, 'severe')]), 1)).toBe('severe');
-  });
-
-  /* A firing alert REPLACES the reading, checked BEFORE the no-reading fallback — the same order
-   * as the firmware, where putting the alert check after the fallback branch would make it
-   * unreachable. */
-  it('shows the alert word rather than the fallback when a rule fires', () => {
-    const w = dyn({ fallback: '--' }, [rule('gte', 100, 'severe')]);
-    expect(previewText(w, 100)).toBe('severe');
-    expect(previewText(w, 99)).toBe('--');
-  });
-
-  /* With no alert, the preview is the placeholder the device would draw — including its affixes,
-   * which is why this is not just the bare fallback. */
-  it('falls back to the formatted placeholder when nothing fires', () => {
-    const w = dyn({ prefix: '', suffix: '°F', fallback: '--' });
-    expect(previewText(w, 70)).toBe('--°F');
-    expect(previewText(w, 70)).toBe(formatPlaceholder(w.format));
-  });
-
-  /* NaN is what an unavailable reading produces, and the rules must return 'none' for it. The
-   * editor's alert toggle works by passing NaN, so this is the real guard, not a special case. */
-  it('treats a NaN probe as no alert and shows the fallback', () => {
-    const w = dyn({ fallback: '--' }, [rule('gte', 100, 'severe')]);
-    expect(previewText(w, NaN)).toBe('--');
-  });
-
-  /* A static widget draws no value, so it contributes no preview text — matching the firmware,
-   * which only stamps widgets that resolve to a reading. */
-  it('gives a non-dynamic widget no text at all', () => {
-    expect(previewText({ role: 'static' }, 100)).toBe('');
-    expect(previewText({}, 100)).toBe('');
-  });
-
-  /* Multiple rules of different severity: the MOST SEVERE wins, as on the device. */
-  it('shows the most severe firing level', () => {
-    const w = dyn(undefined, [rule('gte', 90, 'advisory'), rule('gte', 100, 'severe')]);
-    expect(previewText(w, 105)).toBe('severe');
-    expect(previewText(w, 95)).toBe('advisory');
-  });
-});
-
-/* ---- live values from the device (FR-27) ---- */
+import { previewValue } from '../src/data/format';
+import type { Widget } from '../src/model/config';
 
 describe('preview with device-resolved values (FR-27)', () => {
   const dyn = (over: Partial<Widget> = {}): Widget => ({
@@ -88,46 +12,80 @@ describe('preview with device-resolved values (FR-27)', () => {
    * that draws the glass. */
   it('shows the device value when one is available', () => {
     const w = dyn({ format: { fallback: '--' } });
-    expect(previewTextWithLive(w, NaN, { w1: '58.0°F' })).toBe('58.0°F');
+    expect(previewValue(w, { w1: '58.0°F' }).text).toBe('58.0°F');
   });
 
   /* With nothing from the device the placeholder is shown — which is what the panel itself shows
    * before its first successful fetch, so the two agree either way. */
   it('falls back to the placeholder with no device value', () => {
     const w = dyn({ format: { fallback: '--', suffix: '°F' } });
-    expect(previewTextWithLive(w, NaN, {})).toBe('--°F');
-    expect(previewTextWithLive(w, NaN, { other: '58.0°F' })).toBe('--°F');
+    expect(previewValue(w, {}).text).toBe('--°F');
+    expect(previewValue(w, { other: '58.0°F' }).text).toBe('--°F');
   });
 
   /* A widget with no id cannot be matched to a device value at all. */
   it('falls back for a widget with no id', () => {
     const w: Widget = { id: '', x: 0, y: 0, w: 10, h: 10, role: 'dynamic', format: { fallback: '--' } };
-    expect(previewTextWithLive(w, NaN, { w1: '58.0°F' })).toBe('--');
+    expect(previewValue(w, { w1: '58.0°F' }).text).toBe('--');
   });
 
-  /* The alert probe MUST win over a live value: it is the user asking "what would a firing rule
-   * look like", and if the device value took precedence the toggle would do nothing on any device
-   * that has data — the exact case where a user would test it. */
-  it('lets a firing alert override the device value', () => {
-    const w = dyn({
-      format: { fallback: '--' },
-      alerts: [{ op: 'gte', threshold: 100, level: 'severe' }],
-    });
-    expect(previewTextWithLive(w, 105, { w1: '105.0°F' })).toBe('severe');
-    /* ...and with no alert firing, the device value shows through. */
-    expect(previewTextWithLive(w, 50, { w1: '50.0°F' })).toBe('50.0°F');
+  const cold = dyn({
+    format: { decimals: 0, suffix: '°F' },
+    alerts: [
+      { op: 'lte', threshold: 20, level: 'severe' },
+      { op: 'lte', threshold: 32, level: 'advisory' },
+    ],
+  });
+
+  it.each([
+    [0, '0°F', 'severe'],
+    [20, '20°F', 'severe'],
+    [20.1, '20°F', 'advisory'],
+    [27.4, '27°F', 'advisory'],
+    [32, '32°F', 'advisory'],
+    [32.1, '32°F', 'none'],
+  ] as const)('formats %s independently of its raw threshold result', (value, text, level) => {
+    expect(previewValue(cold, { w1: { text: String(value), value } })).toEqual({ text, level });
+  });
+
+  it.each([-1, 7, Infinity, NaN])('uses one decimal for invalid precision %s during an alert', decimals => {
+    const w = { ...cold, format: { decimals, suffix: '°F' } };
+    expect(previewValue(w, { w1: { text: '27°F', value: 27.42 } }))
+      .toEqual({ text: '27.4°F', level: 'advisory' });
+  });
+
+  it('applies the firmware rule limit to live and simulated markers', () => {
+    const advisory = { op: 'lte', threshold: 32, level: 'advisory' } as const;
+    const w = dyn({ alerts: [...Array(6).fill(advisory), { ...advisory, level: 'severe' }] });
+    for (const simulate of [false, true]) {
+      expect(previewValue(w, { w1: { text: '25', value: 25 } }, simulate).level).toBe('advisory');
+    }
+  });
+
+  it('simulates the strongest marker without replacing the reading', () => {
+    expect(previewValue(cold, { w1: { text: '65°F', value: 65 } }, true))
+      .toEqual({ text: '65°F', level: 'severe' });
+    expect(previewValue(cold, {}, true)).toEqual({ text: '--°F', level: 'severe' });
+  });
+
+  it('never infers a numeric value or an alert from text, a fallback or a missing reading', () => {
+    for (const text of ['off', 'severe', '12', '--']) {
+      expect(previewValue(cold, { w1: { text } })).toEqual({ text, level: 'none' });
+    }
+    expect(previewValue(cold)).toEqual({ text: '--°F', level: 'none' });
+    expect(previewValue({ role: 'static' }, {}, true)).toEqual({ text: '', level: 'none' });
   });
 
   /* An empty string from the device is a REAL value (the alert bar ships with "" so quiet
    * weather leaves it blank), not a missing one — so it must not be replaced by the fallback. */
   it('treats an empty device value as a real value, not a miss', () => {
     const w = dyn({ format: { fallback: '--' } });
-    expect(previewTextWithLive(w, NaN, { w1: '' })).toBe('');
+    expect(previewValue(w, { w1: '' }).text).toBe('');
   });
 
   /* A static widget draws no value, as on the device. */
   it('gives a static widget no text even with a device value', () => {
-    expect(previewTextWithLive({ id: 'w1', role: 'static' }, NaN, { w1: '58.0°F' })).toBe('');
+    expect(previewValue({ id: 'w1', role: 'static' }, { w1: '58.0°F' }).text).toBe('');
   });
 
   /* ---- re-formatting a live reading locally (the "editor doesn't show updated values" fix) ----
@@ -141,12 +99,12 @@ describe('preview with device-resolved values (FR-27)', () => {
     const w = dyn({ format: { decimals: 0, suffix: '°F' } });
     /* The device drew "72.5°F" with the old format (1 decimal, no prefix); the user has since set 0
      * decimals. The box must show the new formatting immediately. */
-    expect(previewTextWithLive(w, NaN, { w1: { text: '72.5°F', value: 72.5 } })).toBe('72°F');
+    expect(previewValue(w, { w1: { text: '72.5°F', value: 72.5 } }).text).toBe('72°F');
   });
 
   it('applies an edited prefix and suffix to the live reading', () => {
     const w = dyn({ format: { decimals: 1, prefix: 'layers ', suffix: ' units' } });
-    expect(previewTextWithLive(w, NaN, { w1: { text: '0.5', value: 0.5 } })).toBe('layers 0.5 units');
+    expect(previewValue(w, { w1: { text: '0.5', value: 0.5 } }).text).toBe('layers 0.5 units');
   });
 
   /* THE DIGITS MUST BE printf's, NOT toFixed's. 72.5 at zero decimals is an exact tie: printf
@@ -155,8 +113,8 @@ describe('preview with device-resolved values (FR-27)', () => {
    * preview-is-a-confident-lie failure NFR-4 exists to prevent. */
   it('rounds a tie the way the device does (half-to-even, not toFixed)', () => {
     const w = dyn({ format: { decimals: 0 } });
-    expect(previewTextWithLive(w, NaN, { w1: { text: '72.5', value: 72.5 } })).toBe('72');
-    expect(previewTextWithLive(w, NaN, { w1: { text: '73.5', value: 73.5 } })).toBe('74');
+    expect(previewValue(w, { w1: { text: '72.5', value: 72.5 } }).text).toBe('72');
+    expect(previewValue(w, { w1: { text: '73.5', value: 73.5 } }).text).toBe('74');
   });
 
   /* A TEXT READING IS ECHOED, NEVER RE-FORMATTED. The device reports no `value` for one (a
@@ -165,17 +123,17 @@ describe('preview with device-resolved values (FR-27)', () => {
    * reports WHICH branch it took rather than letting the app infer it from the string. */
   it('echoes a text reading rather than inventing a number', () => {
     const w = dyn({ format: { decimals: 0, suffix: '°F' } });
-    expect(previewTextWithLive(w, NaN, { w1: { text: 'Clouds' } })).toBe('Clouds');
-    expect(previewTextWithLive(w, NaN, { w1: { text: 'off' } })).toBe('off');
+    expect(previewValue(w, { w1: { text: 'Clouds' } }).text).toBe('Clouds');
+    expect(previewValue(w, { w1: { text: 'off' } }).text).toBe('off');
   });
 
   /* A LIVE VALUE THAT HAPPENS TO BE ZERO MUST STILL ROUND-TRIP: `value: 0` is a real reading (0 °F
    * is plausible weather), so a re-format gated on truthiness instead of presence would drop it. */
   it('re-formats a zero reading', () => {
     const w = dyn({ format: { decimals: 1, suffix: '°F' } });
-    expect(previewTextWithLive(w, NaN, { w1: { text: '0.0°F', value: 0 } })).toBe('0.0°F');
+    expect(previewValue(w, { w1: { text: '0.0°F', value: 0 } }).text).toBe('0.0°F');
     const w2 = dyn({ format: { decimals: 0, prefix: '[' } });
-    expect(previewTextWithLive(w2, NaN, { w1: { text: '0.0', value: 0 } })).toBe('[0');
+    expect(previewValue(w2, { w1: { text: '0.0', value: 0 } }).text).toBe('[0');
   });
 
   /* An OLDER DEVICE, or a test, that supplies only the string: echo it. The re-format is an
@@ -183,6 +141,6 @@ describe('preview with device-resolved values (FR-27)', () => {
    * working exactly as before. */
   it('echoes a bare string from a device that reports no raw reading', () => {
     const w = dyn({ format: { decimals: 0, suffix: '°F' } });
-    expect(previewTextWithLive(w, NaN, { w1: '58.0°F' })).toBe('58.0°F');
+    expect(previewValue(w, { w1: '58.0°F' }).text).toBe('58.0°F');
   });
 });
